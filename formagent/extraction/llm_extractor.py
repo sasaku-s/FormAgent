@@ -51,7 +51,6 @@ def _build_schema_prompt(spec: TemplateSpec) -> str:
     返回值：
         结构化 JSON 描述字符串。
     """
-    # 设置 payload 的值
     payload = {
         "header_fields": [
             {
@@ -77,7 +76,6 @@ def _build_schema_prompt(spec: TemplateSpec) -> str:
             if not c.is_formula_col
         ],
     }
-    # 返回 json.dumps() 处理结果
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -108,7 +106,6 @@ def extract_with_llm(
     """
     # 1. 严格检查开关与配置完整性，未启用时绝不发起网络请求
     if not settings.llm_enabled or not (settings.llm_base_url and settings.llm_api_key and settings.llm_model):
-        # 返回 extract_offline() 处理结果
         return extract_offline(
             template_id=template_id,
             version_id=version_id,
@@ -121,14 +118,12 @@ def extract_with_llm(
 
     # 2. 组装仅含字段元信息与本次用户输入的 Chat Completions 请求体
     schema_desc = _build_schema_prompt(spec)
-    # 设置 system_prompt 的值
     system_prompt = (
         "你是结构化表单提取助手。请严格根据给定字段定义从用户输入中提取 JSON，"
         "顶层必须且仅包含 header（对象）与 items（数组）两个键；缺单价或未提及字段请置为 null，严禁编造或填 0。"
         f"字段定义：{schema_desc}"
     )
     endpoint = f"{settings.llm_base_url}/chat/completions"
-    # 初始化带类型标注的变量 req_body
     req_body: dict[str, Any] = {
         "model": settings.llm_model,
         "temperature": 0.0,
@@ -141,9 +136,7 @@ def extract_with_llm(
 
     # 3. 发起同步请求并做严格异常处理与降级
     try:
-        # 调用 http_pool.get_client() 并赋值给 client
         client = http_pool.get_client()
-        # 调用 client.post() 并赋值给 resp
         resp = client.post(
             endpoint,
             headers={
@@ -154,17 +147,13 @@ def extract_with_llm(
         )
         # 调用 resp.raise_for_status
         resp.raise_for_status()
-        # 调用 resp.json() 并赋值给 data
         data = resp.json()
         raw_content = data["choices"][0]["message"]["content"]
-        # 调用 json.loads() 并赋值给 parsed
         parsed = json.loads(raw_content)
-        # 判断条件 UnaryOp 是否成立
         if not isinstance(parsed, dict):
             raise ValueError("模型返回内容不是 JSON 对象")
         new_header = parsed.get("header") if isinstance(parsed.get("header"), dict) else {}
         new_items = parsed.get("items") if isinstance(parsed.get("items"), list) else []
-        # 设置 clean_items 的值
         clean_items = [it for it in new_items if isinstance(it, dict)]
     except Exception as exc:
         # 任何超时、鉴权失败或 JSON 解析异常均回退离线提取并清晰告知原因
@@ -188,14 +177,11 @@ def extract_with_llm(
         new_items=clean_items,
         new_derived_hints={},
     )
-    # 调用 compute_draft_totals() 并赋值给 Tuple
     computed_total, missing_cnt = compute_draft_totals(merged_draft, spec)
     notices = ["本次已通过显式启用的兼容模型提取（仅发送字段定义与本次输入，未发送历史台账）。"]
-    # 判断条件 Compare 是否成立
     if missing_cnt > 0:
         notices.append(f"有 {missing_cnt} 行明细缺少单价或金额，暂未计入合计。")
 
-    # 返回 ExtractResponse() 处理结果
     return ExtractResponse(
         extractor_mode="llm",
         draft=merged_draft,

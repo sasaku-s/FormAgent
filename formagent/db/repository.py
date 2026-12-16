@@ -108,7 +108,6 @@ def compute_row_fingerprint(row_dict: dict[str, Any]) -> str:
         for k, v in sorted(row_dict.items(), key=lambda item: str(item[0]))
         if not str(k).startswith("_")
     }
-    # 调用 json.dumps() 并赋值给 raw
     raw = json.dumps(normalized, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
@@ -123,25 +122,19 @@ def _coerce_float(val: Any) -> float | None:
     返回值：
         转换后的浮点数，或 None。
     """
-    # 判断条件 BoolOp 是否成立
+    # 空值或布尔值直接返回 None，绝不强转为 0 污染金额统计
     if val is None or isinstance(val, bool):
-        # 返回 Constant 处理结果
         return None
-    # 判断条件 isinstance() 是否成立
     if isinstance(val, (int, float)):
-        # 返回 float() 处理结果
         return float(val)
+    # 兼容千分位逗号格式（如 "3,850.00"）
     text = str(val).strip().replace(",", "")
-    # 判断条件 UnaryOp 是否成立
     if not text:
-        # 返回 Constant 处理结果
         return None
-    # 捕获并处理执行过程中的异常
     try:
-        # 返回 float() 处理结果
         return float(text)
     except ValueError:
-        # 返回 Constant 处理结果
+        # 无法解析为合法数字时返回 None，由上层按缺价或异常提示处理
         return None
 
 
@@ -156,25 +149,18 @@ def _extract_typed_values(val: Any, field_type: str) -> tuple[str | None, float 
     返回值：
         (文本值, 数值, 标准日期字符串) 三元组。
     """
-    # 判断条件 Compare 是否成立
     if val is None:
-        # 返回 Tuple 处理结果
         return (None, None, None)
-    # 调用 str().strip() 并赋值给 text
     text = str(val).strip()
-    # 判断条件 UnaryOp 是否成立
     if not text:
-        # 返回 Tuple 处理结果
         return (None, None, None)
     if field_type in ("number", "integer"):
         # 数值型同时保留规范数字与原文本
         num = _coerce_float(val)
-        # 返回 Tuple 处理结果
         return (text, num, None)
     if field_type == "date":
         # 日期型保留文本并尝试提取 YYYY-MM-DD 标准日期
         date_val = text[:10] if len(text) >= 10 and text[4] == "-" and text[7] == "-" else None
-        # 返回 Tuple 处理结果
         return (text, None, date_val)
     # 文本型仅填 value_text
     return (text, None, None)
@@ -200,7 +186,6 @@ class FormRepository:
         返回值：
             None。
         """
-        # 设置 self.db 的值
         self.db = db
 
     # ---------- 3.1 审计日志辅助 ----------
@@ -223,7 +208,6 @@ class FormRepository:
         返回值：
             None。
         """
-        # 执行 SQLite 数据库语句
         conn.execute(
             """
             INSERT INTO audit_logs (event_type, target_id, detail_json, created_at)
@@ -264,22 +248,17 @@ class FormRepository:
         compat_key = compute_schema_compatibility_key(spec)
         # 序列化规格与别称列表为 JSON 字符串
         spec_json = spec.model_dump_json()
-        # 调用 json.dumps() 并赋值给 aliases_json
         aliases_json = json.dumps(aliases, ensure_ascii=False)
 
-        # 进入上下文管理器并自动管理资源生命周期
         with self.db.write_transaction() as conn:
-            # 判断条件 template_id 是否成立
             if template_id:
                 # 校验待更新模板是否存在
                 existing = conn.execute(
                     "SELECT template_id FROM templates WHERE template_id = ?",
                     (template_id,),
                 ).fetchone()
-                # 判断条件 UnaryOp 是否成立
                 if not existing:
                     raise ValueError(f"未找到模板：{template_id}")
-                # 设置 tid 的值
                 tid = template_id
                 # 计算递增版本号（max(version_no) + 1），历史版本保持不可变
                 row = conn.execute(
@@ -290,9 +269,7 @@ class FormRepository:
             else:
                 # 新建模板主记录，初始版本号设为 1
                 tid = f"tpl_{uuid.uuid4().hex[:12]}"
-                # 设置 version_no 的值
                 version_no = 1
-                # 执行 SQLite 数据库语句
                 conn.execute(
                     """
                     INSERT INTO templates (
@@ -305,7 +282,6 @@ class FormRepository:
 
             # 插入不可变新版本快照
             vid = f"ver_{uuid.uuid4().hex[:12]}"
-            # 执行 SQLite 数据库语句
             conn.execute(
                 """
                 INSERT INTO template_versions (
@@ -337,7 +313,6 @@ class FormRepository:
 
         # 刷新读缓存版本号
         self.db.bump_cache_epoch()
-        # 返回 Dict 处理结果
         return {
             "template_id": tid,
             "version_id": vid,
@@ -355,7 +330,6 @@ class FormRepository:
         返回值：
             模板字典列表。
         """
-        # 进入上下文管理器并自动管理资源生命周期
         with self.db.read_connection() as conn:
             sql = """
                 SELECT t.*, v.version_no, v.orig_file_path, v.orig_file_sha256,
@@ -363,18 +337,13 @@ class FormRepository:
                 FROM templates t
                 LEFT JOIN template_versions v ON t.current_version_id = v.version_id
             """
-            # 判断条件 UnaryOp 是否成立
             if not include_inactive:
                 sql += " WHERE t.is_active = 1"
             sql += " ORDER BY t.updated_at DESC"
-            # 调用 conn.execute().fetchall() 并赋值给 rows
             rows = conn.execute(sql).fetchall()
 
-        # 初始化带类型标注的变量 results
         results: list[dict[str, Any]] = []
-        # 遍历 rows 中的每一项
         for r in rows:
-            # 向列表追加元素（results.append）
             results.append(
                 {
                     "template_id": r["template_id"],
@@ -393,7 +362,6 @@ class FormRepository:
                     "updated_at": r["updated_at"],
                 }
             )
-        # 返回 results 处理结果
         return results
 
     def get_template_version(
@@ -409,11 +377,8 @@ class FormRepository:
         返回值：
             包含模板元数据与反序列化后 TemplateSpec 的字典，找不到返回 None。
         """
-        # 进入上下文管理器并自动管理资源生命周期
         with self.db.read_connection() as conn:
-            # 判断条件 version_id 是否成立
             if version_id:
-                # 调用 conn.execute().fetchone() 并赋值给 row
                 row = conn.execute(
                     """
                     SELECT t.name, t.aliases_json, t.file_type, t.ledger_mode, t.description,
@@ -426,7 +391,6 @@ class FormRepository:
                     (template_id, version_id),
                 ).fetchone()
             else:
-                # 调用 conn.execute().fetchone() 并赋值给 row
                 row = conn.execute(
                     """
                     SELECT t.name, t.aliases_json, t.file_type, t.ledger_mode, t.description,
@@ -439,11 +403,8 @@ class FormRepository:
                     (template_id,),
                 ).fetchone()
 
-        # 判断条件 UnaryOp 是否成立
         if not row:
-            # 返回 Constant 处理结果
             return None
-        # 返回 Dict 处理结果
         return {
             "template_id": row["template_id"],
             "name": row["name"],
@@ -486,15 +447,10 @@ class FormRepository:
         """
         # 1. 写入表头级自定义字段索引
         for hf in spec.header_fields:
-            # 调用 header.get() 并赋值给 raw_val
             raw_val = header.get(hf.field_key)
-            # 调用 _extract_typed_values() 并赋值给 Tuple
             v_text, v_num, v_date = _extract_typed_values(raw_val, hf.field_type)
-            # 判断条件 BoolOp 是否成立
             if v_text is None and v_num is None and v_date is None:
-                # 跳过本次循环，继续处理下一项
                 continue
-            # 执行 SQLite 数据库语句
             conn.execute(
                 """
                 INSERT INTO record_field_values (
@@ -517,19 +473,14 @@ class FormRepository:
 
         # 2. 按语义角色索引列定义，方便快速识别数量/单位/单价/金额/材料/规格/业务键
         role_to_key: dict[str, str] = {}
-        # 遍历 spec.detail_table.columns 中的每一项
         for col in spec.detail_table.columns:
             if col.semantic_role != "none" and col.semantic_role not in role_to_key:
-                # 设置 role_to_key[...] 的值
                 role_to_key[col.semantic_role] = col.field_key
         # 同步查找表头中配置的业务主键字段（如「单据编号」放在表头而非明细列时）
         hdr_biz_key = next((hf.field_key for hf in spec.header_fields if hf.semantic_role == "business_key"), "")
 
-        # 设置 total_amount 的值
         total_amount = 0.0
-        # 设置 has_any_amount 的值
         has_any_amount = False
-        # 设置 missing_price_count 的值
         missing_price_count = 0
 
         # 3. 逐行写入明细并计算参考金额（缺价严格保持 NULL，绝不填 0）
@@ -540,42 +491,30 @@ class FormRepository:
 
             # 若配置了数量与单价且二者均非空，优先按数量*单价计算金额；否则取显式金额列
             if qty is not None and price is not None:
-                # 初始化带类型标注的变量 amt
                 amt: float | None = round(qty * price, 4)
             else:
-                # 设置 amt 的值
                 amt = round(explicit_amt, 4) if explicit_amt is not None else None
 
-            # 判断是否缺价：存在单价列或金额列配置，但本行最终无法得到金额
+            # 缺单价或缺金额时置 missing_price=1 且绝不将金额计入 total_amount
             has_price_config = ("unit_price" in role_to_key) or ("amount" in role_to_key)
-            # 设置 is_missing_price 的值
             is_missing_price = 1 if (has_price_config and amt is None) else 0
-            # 判断条件 is_missing_price 是否成立
             if is_missing_price:
-                # 累加更新 missing_price_count
                 missing_price_count += 1
-            # 判断条件 Compare 是否成立
             elif amt is not None:
-                # 累加更新 total_amount
                 total_amount += amt
-                # 设置 has_any_amount 的值
                 has_any_amount = True
 
             # 提取常用冗余展示字段，方便统一检索
             material_val = row_data.get(role_to_key.get("material_or_item", ""))
             spec_val = row_data.get(role_to_key.get("spec", ""))
             unit_col_key = role_to_key.get("unit", "")
-            # 设置 unit_val 的值
             unit_val = row_data.get(unit_col_key) if unit_col_key else None
-            # 判断条件 UnaryOp 是否成立
             if not unit_val:
                 # 若明细无独立单位列，尝试取数量列配置的默认单位
                 qty_col = next((c for c in spec.detail_table.columns if c.semantic_role == "quantity"), None)
-                # 设置 unit_val 的值
                 unit_val = qty_col.unit if qty_col else None
             # 提取业务主键时同时兜底明细行与表头，与旧表导入比对保持同源
             biz_col_key = role_to_key.get("business_key", "")
-            # 设置 biz_key_val 的值
             biz_key_val = (
                 row_data.get(biz_col_key)
                 if (biz_col_key and row_data.get(biz_col_key) is not None)
@@ -586,7 +525,6 @@ class FormRepository:
 
             # 统一使用「表头 + 明细」联合指纹，确保与旧 Excel 预览比对 100% 同源
             row_fp = compute_row_fingerprint({**header, **row_data})
-            # 调用 conn.execute() 并赋值给 cursor
             cursor = conn.execute(
                 """
                 INSERT INTO form_line_items (
@@ -611,21 +549,15 @@ class FormRepository:
                     json.dumps(row_data, ensure_ascii=False),
                 ),
             )
-            # 调用 int() 并赋值给 item_id
             item_id = int(cursor.lastrowid)
 
             # 写入明细行级自定义字段规范化索引
             for col in spec.detail_table.columns:
                 raw_col_val = amt if (col.semantic_role == "amount" and amt is not None) else row_data.get(col.field_key)
-                # 调用 _extract_typed_values() 并赋值给 Tuple
                 v_text, v_num, v_date = _extract_typed_values(raw_col_val, col.field_type)
-                # 判断条件 BoolOp 是否成立
                 if v_text is None and v_num is None and v_date is None:
-                    # 跳过本次循环，继续处理下一项
                     continue
-                # 设置 effective_unit 的值
                 effective_unit = (str(unit_val).strip() if unit_val else None) or col.unit
-                # 执行 SQLite 数据库语句
                 conn.execute(
                     """
                     INSERT INTO record_field_values (
@@ -647,9 +579,8 @@ class FormRepository:
                     ),
                 )
 
-        # 设置 computed_total 的值
+        # 全缺价或未配置金额列时返回 None，区分“无可用金额”与“真实合计为 0”
         computed_total = round(total_amount, 4) if has_any_amount else None
-        # 返回 Tuple 处理结果
         return (computed_total, missing_price_count)
 
     # ---------- 3.4 两阶段防撕裂入库与幂等重放 ----------
@@ -674,32 +605,23 @@ class FormRepository:
         返回值：
             包含 action（'replay' | 'proceed'）、record_id、seq_no、computed_total_amount 等字段的字典。
         """
-        # 调用 utc_now_iso() 并赋值给 now
         now = utc_now_iso()
         # 提取主单据日期与核心对象字段，方便列表快速展示
         record_date: str | None = None
-        # 初始化带类型标注的变量 primary_subject
         primary_subject: str | None = None
-        # 遍历 spec.header_fields 中的每一项
         for hf in spec.header_fields:
-            # 调用 draft.header.get() 并赋值给 val
             val = draft.header.get(hf.field_key)
             if hf.semantic_role == "date" and val and not record_date:
-                # 设置 record_date 的值
                 record_date = str(val).strip()[:10]
             if hf.semantic_role == "subject" and val and not primary_subject:
-                # 调用 str().strip() 并赋值给 primary_subject
                 primary_subject = str(val).strip()
 
-        # 进入上下文管理器并自动管理资源生命周期
         with self.db.write_transaction() as conn:
-            # 调用 conn.execute().fetchone() 并赋值给 existing
             existing = conn.execute(
                 "SELECT * FROM form_records WHERE idempotency_key = ?",
                 (idempotency_key,),
             ).fetchone()
 
-            # 判断条件 existing 是否成立
             if existing:
                 if existing["status"] == "committed":
                     # 已完成提交，直接幂等重放原结果，绝不新增第二笔记录
@@ -712,16 +634,14 @@ class FormRepository:
                         "computed_total_amount": existing["computed_total_amount"],
                         "missing_price_count": int(existing["missing_price_count"]),
                     }
-                # 之前为 pending_render 或 failed，允许使用原 record_id 覆盖草稿并重试渲染
+                # 之前为 pending_render 或 failed 时允许原幂等键重试：先清旧明细再重写占位单
                 record_id = existing["record_id"]
                 seq_no = int(existing["seq_no"])
                 conn.execute("DELETE FROM form_line_items WHERE record_id = ?", (record_id,))
                 conn.execute("DELETE FROM record_field_values WHERE record_id = ?", (record_id,))
-                # 调用 self._insert_items_and_field_values() 并赋值给 Tuple
                 computed_total, missing_cnt = self._insert_items_and_field_values(
                     conn, record_id, spec, draft.header, draft.items
                 )
-                # 执行 SQLite 数据库语句
                 conn.execute(
                     """
                     UPDATE form_records
@@ -743,7 +663,6 @@ class FormRepository:
                         record_id,
                     ),
                 )
-                # 返回 Dict 处理结果
                 return {
                     "action": "proceed",
                     "record_id": record_id,
@@ -760,7 +679,6 @@ class FormRepository:
             seq_no = int(seq_row["max_seq"]) + 1
             record_id = f"rec_{uuid.uuid4().hex[:12]}"
 
-            # 执行 SQLite 数据库语句
             conn.execute(
                 """
                 INSERT INTO form_records (
@@ -785,11 +703,9 @@ class FormRepository:
                     now,
                 ),
             )
-            # 调用 self._insert_items_and_field_values() 并赋值给 Tuple
             computed_total, missing_cnt = self._insert_items_and_field_values(
                 conn, record_id, spec, draft.header, draft.items
             )
-            # 执行 SQLite 数据库语句
             conn.execute(
                 """
                 UPDATE form_records
@@ -798,7 +714,6 @@ class FormRepository:
                 """,
                 (computed_total, missing_cnt, record_id),
             )
-            # 返回 Dict 处理结果
             return {
                 "action": "proceed",
                 "record_id": record_id,
@@ -818,11 +733,8 @@ class FormRepository:
         返回值：
             None。
         """
-        # 调用 utc_now_iso() 并赋值给 now
         now = utc_now_iso()
-        # 进入上下文管理器并自动管理资源生命周期
         with self.db.write_transaction() as conn:
-            # 执行 SQLite 数据库语句
             conn.execute(
                 """
                 UPDATE form_records
@@ -853,11 +765,8 @@ class FormRepository:
         返回值：
             None。
         """
-        # 调用 utc_now_iso() 并赋值给 now
         now = utc_now_iso()
-        # 进入上下文管理器并自动管理资源生命周期
         with self.db.write_transaction() as conn:
-            # 执行 SQLite 数据库语句
             conn.execute(
                 """
                 UPDATE form_records
@@ -895,46 +804,33 @@ class FormRepository:
         返回值：
             统计字典：{"cleaned_tmp": int, "recovered_committed": int, "marked_failed": int}。
         """
-        # 设置 cleaned_tmp 的值
         cleaned_tmp = 0
-        # 判断条件 generated_dir.exists() 是否成立
         if generated_dir.exists():
             # 清理所有半截临时文件（同时兼容 *.tmp.* 与 *.tmp 两种命名）
             tmp_candidates = list(generated_dir.glob("*.tmp.*")) + list(generated_dir.glob("*.tmp"))
-            # 遍历 set() 中的每一项
             for tmp_file in set(tmp_candidates):
-                # 捕获并处理执行过程中的异常
                 try:
                     # 调用 tmp_file.unlink
                     tmp_file.unlink(missing_ok=True)
-                    # 累加更新 cleaned_tmp
                     cleaned_tmp += 1
                 except OSError:
-                    # 占位跳过，无额外操作
                     pass
 
-        # 设置 recovered_committed 的值
         recovered_committed = 0
-        # 设置 marked_failed 的值
         marked_failed = 0
-        # 调用 utc_now_iso() 并赋值给 now
         now = utc_now_iso()
 
-        # 进入上下文管理器并自动管理资源生命周期
         with self.db.write_transaction() as conn:
-            # 调用 conn.execute().fetchall() 并赋值给 pending_rows
             pending_rows = conn.execute(
                 "SELECT record_id, generated_file_path FROM form_records WHERE status = 'pending_render'"
             ).fetchall()
 
-            # 遍历 pending_rows 中的每一项
             for row in pending_rows:
                 rec_id = row["record_id"]
                 # 查找是否存在已落盘的目标文件（命名约定：{record_id}_*.*）
                 candidate: Path | None = None
                 if row["generated_file_path"] and Path(row["generated_file_path"]).exists():
                     candidate = Path(row["generated_file_path"])
-                # 判断条件 generated_dir.exists() 是否成立
                 elif generated_dir.exists():
                     # 排除所有临时文件，只匹配已正式落盘的目标文件
                     matches = [
@@ -942,12 +838,9 @@ class FormRepository:
                         for p in generated_dir.glob(f"{rec_id}_*")
                         if ".tmp." not in p.name and not p.name.endswith(".tmp")
                     ]
-                    # 判断条件 matches 是否成立
                     if matches:
-                        # 设置 candidate 的值
                         candidate = matches[0]
 
-                # 判断条件 BoolOp 是否成立
                 if candidate and verify_file_fn(candidate):
                     # 目标文件已就位且校验完整，补齐 committed 状态并留审计
                     conn.execute(
@@ -959,7 +852,6 @@ class FormRepository:
                         """,
                         (str(candidate), now, rec_id),
                     )
-                    # 执行 SQLite 数据库语句
                     conn.execute(
                         """
                         INSERT INTO record_revisions (
@@ -975,7 +867,6 @@ class FormRepository:
                             now,
                         ),
                     )
-                    # 累加更新 recovered_committed
                     recovered_committed += 1
                 else:
                     # 无可用完整文件，标记为 failed 供人工原单重试（不会产生重复单据）
@@ -987,10 +878,8 @@ class FormRepository:
                         """,
                         ("进程中断前未完成出表，请安全重试", now, rec_id),
                     )
-                    # 累加更新 marked_failed
                     marked_failed += 1
 
-            # 判断条件 BoolOp 是否成立
             if cleaned_tmp or recovered_committed or marked_failed:
                 # 调用 self._log_audit
                 self._log_audit(
@@ -1004,12 +893,10 @@ class FormRepository:
                     },
                 )
 
-        # 判断条件 Compare 是否成立
         if recovered_committed > 0:
             # 调用 self.db.bump_cache_epoch
             self.db.bump_cache_epoch()
 
-        # 返回 Dict 处理结果
         return {
             "cleaned_tmp": cleaned_tmp,
             "recovered_committed": recovered_committed,
@@ -1029,7 +916,6 @@ class FormRepository:
         """
         # 走严格只读连接查询单据主表、明细行及全部修订审计记录
         with self.db.read_connection() as conn:
-            # 调用 conn.execute().fetchone() 并赋值给 rec
             rec = conn.execute(
                 """
                 SELECT r.*, t.name AS template_name, v.version_no, v.orig_file_path
@@ -1040,9 +926,7 @@ class FormRepository:
                 """,
                 (record_id,),
             ).fetchone()
-            # 判断条件 UnaryOp 是否成立
             if not rec:
-                # 返回 Constant 处理结果
                 return None
 
             # 按行序升序读取关联明细行
@@ -1056,7 +940,6 @@ class FormRepository:
                 (record_id,),
             ).fetchall()
 
-        # 返回 Dict 处理结果
         return {
             "record_id": rec["record_id"],
             "seq_no": rec["seq_no"],
@@ -1124,11 +1007,8 @@ class FormRepository:
         返回值：
             托管来源字典列表。
         """
-        # 进入上下文管理器并自动管理资源生命周期
         with self.db.read_connection() as conn:
-            # 判断条件 template_id 是否成立
             if template_id:
-                # 调用 conn.execute().fetchall() 并赋值给 rows
                 rows = conn.execute(
                     """
                     SELECT ms.*, t.name AS template_name
@@ -1140,7 +1020,6 @@ class FormRepository:
                     (template_id,),
                 ).fetchall()
             else:
-                # 调用 conn.execute().fetchall() 并赋值给 rows
                 rows = conn.execute(
                     """
                     SELECT ms.*, t.name AS template_name
@@ -1149,7 +1028,6 @@ class FormRepository:
                     ORDER BY ms.registered_at DESC
                     """
                 ).fetchall()
-        # 返回 ListComp 处理结果
         return [dict(r) for r in rows]
 
     def list_import_batches(self, template_id: str | None = None) -> list[dict[str, Any]]:
@@ -1162,11 +1040,8 @@ class FormRepository:
         返回值：
             导入批次列表。
         """
-        # 进入上下文管理器并自动管理资源生命周期
         with self.db.read_connection() as conn:
-            # 判断条件 template_id 是否成立
             if template_id:
-                # 调用 conn.execute().fetchall() 并赋值给 rows
                 rows = conn.execute(
                     """
                     SELECT b.*, ms.source_key, ms.sheet_name
@@ -1178,7 +1053,6 @@ class FormRepository:
                     (template_id,),
                 ).fetchall()
             else:
-                # 调用 conn.execute().fetchall() 并赋值给 rows
                 rows = conn.execute(
                     """
                     SELECT b.*, ms.source_key, ms.sheet_name
@@ -1187,7 +1061,6 @@ class FormRepository:
                     ORDER BY b.created_at DESC
                     """
                 ).fetchall()
-        # 返回 ListComp 处理结果
         return [
             {**dict(r), "summary": json.loads(r["summary_json"] or "{}")}
             for r in rows

@@ -420,16 +420,12 @@ class QuerySpec(BaseModel):
         返回值：
             合法的日期字符串或 None。
         """
-        # 判断条件 BoolOp 是否成立
         if v is None or not v.strip():
-            # 返回 Constant 处理结果
             return None
-        # 调用 v.strip() 并赋值给 cleaned
         cleaned = v.strip()
         # 简单结构校验：长度为 10 且包含两个连字符
         if len(cleaned) != 10 or cleaned[4] != "-" or cleaned[7] != "-":
             raise ValueError("日期筛选必须使用 YYYY-MM-DD 格式")
-        # 返回 cleaned 处理结果
         return cleaned
 
 

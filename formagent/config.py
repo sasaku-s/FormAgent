@@ -53,7 +53,6 @@ def _sanitize_proxy_env() -> None:
     """
     # 需要检查的常见代理环境变量名（含大小写形式）
     proxy_keys = ("ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy")
-    # 遍历 proxy_keys 中的每一项
     for key in proxy_keys:
         # 读取当前代理环境变量值并转为小写做前缀判断
         val = os.environ.get(key, "").strip().lower()
@@ -73,17 +72,14 @@ def _parse_bool(raw: str | None, default: bool = False) -> bool:
     返回值：
         解析后的布尔值。
     """
-    # 判断条件 BoolOp 是否成立
     if raw is None or not raw.strip():
         # 未配置时直接返回默认值
         return default
     # 统一转小写并去除首尾空白
     normalized = raw.strip().lower()
     if normalized in {"1", "true", "yes", "on"}:
-        # 返回 Constant 处理结果
         return True
     if normalized in {"0", "false", "no", "off"}:
-        # 返回 Constant 处理结果
         return False
     # 无法识别的取值退回默认安全值
     return default
@@ -100,11 +96,9 @@ def _validate_timezone(tz_name: str) -> str:
         合法的 IANA 时区名称字符串。
     """
     candidate = (tz_name or "").strip() or "Asia/Shanghai"
-    # 捕获并处理执行过程中的异常
     try:
         # 尝试构建 ZoneInfo 实例以验证系统/tzdata 是否支持该时区
         ZoneInfo(candidate)
-        # 返回 candidate 处理结果
         return candidate
     except ZoneInfoNotFoundError:
         # 若环境缺少 tzdata 或配置拼写有误，回退到默认上海时区
@@ -197,7 +191,6 @@ def load_settings(data_dir_override: str | Path | None = None) -> Settings:
 
     # 解析数据根目录并转为绝对路径
     raw_data_dir = data_dir_override or os.environ.get("FORMAGENT_DATA_DIR") or "./data"
-    # 调用 Path().expanduser().resolve() 并赋值给 data_dir
     data_dir = Path(raw_data_dir).expanduser().resolve()
 
     # 解析各项导出与封存子目录路径
@@ -206,14 +199,12 @@ def load_settings(data_dir_override: str | Path | None = None) -> Settings:
     try:
         port = int(os.environ.get("FORMAGENT_PORT", "8000"))
     except ValueError:
-        # 设置 port 的值
         port = 8000
 
     # 解析模型超时秒数，非法数字回退到 20.0 秒
     try:
         llm_timeout = float(os.environ.get("FORMAGENT_LLM_TIMEOUT", "20.0"))
     except ValueError:
-        # 设置 llm_timeout 的值
         llm_timeout = 20.0
 
     # 构建并返回只读配置对象

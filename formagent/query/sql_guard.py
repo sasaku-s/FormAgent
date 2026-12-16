@@ -61,20 +61,17 @@ def assert_readonly_sql(sql: str) -> None:
         None（校验通过静默返回）。
     """
     cleaned = (sql or "").strip()
-    # 判断条件 UnaryOp 是否成立
     if not cleaned:
         raise SqlGuardError("SQL 语句不能为空。")
 
     # 防线 1：正则快速拦截显式写关键词（不依赖字符串字面量误杀，后续还会做 AST 确认）
     # 剥离单引号字符串字面量后再检查关键词，避免正常业务筛选词误触发
     without_literals = re.sub(r"'(?:''|[^'])*'", "''", cleaned)
-    # 判断条件 _FORBIDDEN_KEYWORDS_RE.search() 是否成立
     if _FORBIDDEN_KEYWORDS_RE.search(without_literals):
         raise SqlGuardError("检测到非只读 SQL 关键词，已拒绝执行。")
 
     # 防线 2：禁止访问系统元数据表与高危扩展函数
     lowered_no_lit = without_literals.lower()
-    # 遍历 _FORBIDDEN_IDENTIFIERS 中的每一项
     for bad_ident in _FORBIDDEN_IDENTIFIERS:
         if re.search(rf"\b{re.escape(bad_ident)}\b", lowered_no_lit):
             raise SqlGuardError(f"禁止访问系统表或高危函数：{bad_ident}")
@@ -85,11 +82,9 @@ def assert_readonly_sql(sql: str) -> None:
     except Exception as exc:
         raise SqlGuardError(f"SQL 语法解析失败：{exc}") from exc
 
-    # 判断条件 BoolOp 是否成立
     if len(statements) != 1 or statements[0] is None:
         raise SqlGuardError("仅允许执行单条 SELECT/WITH 只读查询语句。")
 
-    # 设置 root 的值
     root = statements[0]
 
     # 防线 4：根节点必须为 Select 或 Union（CTE WITH 挂在 Select 上）
@@ -111,8 +106,6 @@ def assert_readonly_sql(sql: str) -> None:
         )
         if t is not None
     )
-    # 遍历 root.walk() 中的每一项
     for node in root.walk():
-        # 判断条件 BoolOp 是否成立
         if forbidden_node_types and isinstance(node, forbidden_node_types):
             raise SqlGuardError(f"AST 中存在禁止的非只读节点：{type(node).__name__}")

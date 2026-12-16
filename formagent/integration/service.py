@@ -65,11 +65,8 @@ class IntegrationService:
         """
         # 绑定配置、仓储、统一查询引擎与可选模型连接池
         self.settings = settings
-        # 设置 self.repo 的值
         self.repo = repo
-        # 设置 self.query_engine 的值
         self.query_engine = query_engine
-        # 设置 self.http_pool 的值
         self.http_pool = http_pool
 
     def list_ledgers(self) -> list[dict[str, Any]]:
@@ -84,9 +81,7 @@ class IntegrationService:
         """
         # 仅读取处于启用状态的模板元信息
         templates = self.repo.list_templates(include_inactive=False)
-        # 初始化带类型标注的变量 ledgers
         ledgers: list[dict[str, Any]] = []
-        # 遍历 templates 中的每一项
         for tpl in templates:
             spec = tpl.get("spec") or {}
             # 提取表头字段的脱敏语义定义（不含任何业务值）
@@ -127,7 +122,6 @@ class IntegrationService:
                     "detail_columns": detail_cols,
                 }
             )
-        # 返回 ledgers 处理结果
         return ledgers
 
     def query_ledger(self, query_spec: QuerySpec) -> dict[str, Any]:
@@ -140,7 +134,6 @@ class IntegrationService:
         返回值：
             包含汇总、分单位数量、缺价提示与原单追溯入口的查询结果字典。
         """
-        # 返回 self.query_engine.execute() 处理结果
         return self.query_engine.execute(query_spec)
 
     def list_managed_sources(self) -> list[dict[str, Any]]:
@@ -153,7 +146,6 @@ class IntegrationService:
         返回值：
             托管源列表（含 file_sha256 与 file_md5）。
         """
-        # 返回 self.repo.list_managed_sources() 处理结果
         return self.repo.list_managed_sources()
 
     def create_draft_handoff(self, req: IntegrationDraftRequest) -> dict[str, Any]:
@@ -168,13 +160,11 @@ class IntegrationService:
         """
         # 校验目标模板及启用版本是否存在
         tpl_info = self.repo.get_template_version(req.template_id)
-        # 判断条件 UnaryOp 是否成立
         if not tpl_info:
             raise ValueError(f"未找到模板：{req.template_id}")
 
         # 按调用模式执行结构化草稿提取（默认走离线规则）
         if req.mode == "llm":
-            # 调用 extract_with_llm() 并赋值给 result
             result = extract_with_llm(
                 settings=self.settings,
                 http_pool=self.http_pool,
@@ -184,7 +174,6 @@ class IntegrationService:
                 user_text=req.user_text,
             )
         else:
-            # 调用 extract_offline() 并赋值给 result
             result = extract_offline(
                 template_id=req.template_id,
                 version_id=tpl_info["version_id"],

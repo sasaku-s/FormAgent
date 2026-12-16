@@ -57,5 +57,4 @@ class NoopContextProvider:
         返回值：
             空列表 []。
         """
-        # 返回 List 处理结果
         return []

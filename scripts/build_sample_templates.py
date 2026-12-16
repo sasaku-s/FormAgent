@@ -41,14 +41,11 @@ def build_material_entry_xlsx(out_dir: Path) -> Path:
     返回值：
         生成的 material_entry_v1.xlsx 路径。
     """
-    # 调用 openpyxl.Workbook() 并赋值给 wb
     wb = openpyxl.Workbook()
-    # 设置 ws 的值
     ws = wb.active
     ws.title = "进场单"
 
     thin = Side(style="thin", color="333333")
-    # 调用 Border() 并赋值给 border
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
 
     # 合并第 1 行作为单据主标题
@@ -69,28 +66,19 @@ def build_material_entry_xlsx(out_dir: Path) -> Path:
 
     # 第 6 行为明细列标题
     headers = ["序号", "材料名称", "规格型号", "单位", "数量", "单价(元)", "金额(元)"]
-    # 遍历 enumerate() 中的每一项
     for c_idx, title in enumerate(headers, start=1):
-        # 调用 ws.cell() 并赋值给 cell
         cell = ws.cell(row=6, column=c_idx, value=title)
-        # 调用 Font() 并赋值给 cell.font
         cell.font = Font(bold=True)
-        # 设置 cell.border 的值
         cell.border = border
         cell.alignment = Alignment(horizontal="center")
 
     # 第 7-14 行预留 8 行明细区，G 列保留行内公式，绝不被回填覆盖
     for offset in range(8):
-        # 设置 r 的值
         r = 7 + offset
-        # 设置 ws.cell().border 的值
         ws.cell(row=r, column=1, value=offset + 1).border = border
-        # 遍历 range() 中的每一项
         for c in range(2, 7):
-            # 设置 ws.cell().border 的值
             ws.cell(row=r, column=c, value=None).border = border
         f_cell = ws.cell(row=r, column=7, value=f'=IF(AND(E{r}<>"",F{r}<>""),E{r}*F{r},"")')
-        # 设置 f_cell.border 的值
         f_cell.border = border
 
     # 第 15 行为底部合计公式区
@@ -101,9 +89,7 @@ def build_material_entry_xlsx(out_dir: Path) -> Path:
     target = out_dir / "material_entry_v1.xlsx"
     # 调用 wb.save
     wb.save(target)
-    # 关闭资源连接（wb.close）
     wb.close()
-    # 返回 target 处理结果
     return target
 
 
@@ -118,19 +104,15 @@ def build_material_entry_docx(out_dir: Path) -> Path:
     返回值：
         生成的 material_entry_v1.docx 路径。
     """
-    # 调用 Document() 并赋值给 doc
     doc = Document()
     doc.add_heading("施工材料进场验收单（Word 样表）", level=1)
     doc.add_paragraph("项目名称：{{project_name}}    进场日期：{{entry_date}}")
     doc.add_paragraph("供应商：{{supplier}}    验收人：{{inspector}}")
 
-    # 调用 doc.add_table() 并赋值给 tbl
     tbl = doc.add_table(rows=2, cols=6)
     tbl.style = "Table Grid"
     titles = ["材料名称", "规格", "单位", "数量", "单价", "金额"]
-    # 遍历 enumerate() 中的每一项
     for idx, t in enumerate(titles):
-        # 设置 tbl.rows[...].cells[...].text 的值
         tbl.rows[0].cells[idx].text = t
     # 第 2 行作为样例行保留空值，供渲染器深拷贝扩展
     for idx in range(6):
@@ -139,7 +121,6 @@ def build_material_entry_docx(out_dir: Path) -> Path:
     target = out_dir / "material_entry_v1.docx"
     # 调用 doc.save
     doc.save(str(target))
-    # 返回 target 处理结果
     return target
 
 
@@ -154,9 +135,7 @@ def build_expense_reimbursement_xlsx(out_dir: Path) -> Path:
     返回值：
         生成的 expense_reimbursement_v1.xlsx 路径。
     """
-    # 调用 openpyxl.Workbook() 并赋值给 wb
     wb = openpyxl.Workbook()
-    # 设置 ws 的值
     ws = wb.active
     ws.title = "报销单"
 
@@ -170,14 +149,10 @@ def build_expense_reimbursement_xlsx(out_dir: Path) -> Path:
     ws["C3"] = "报销事由："
 
     headers = ["序号", "费用类别", "摘要说明", "票据张数", "报销金额(元)"]
-    # 遍历 enumerate() 中的每一项
     for c_idx, title in enumerate(headers, start=1):
-        # 调用 Font() 并赋值给 ws.cell().font
         ws.cell(row=6, column=c_idx, value=title).font = Font(bold=True)
 
-    # 遍历 range() 中的每一项
     for offset in range(6):
-        # 设置 r 的值
         r = 7 + offset
         # 调用 ws.cell
         ws.cell(row=r, column=1, value=offset + 1)
@@ -188,9 +163,7 @@ def build_expense_reimbursement_xlsx(out_dir: Path) -> Path:
     target = out_dir / "expense_reimbursement_v1.xlsx"
     # 调用 wb.save
     wb.save(target)
-    # 关闭资源连接（wb.close）
     wb.close()
-    # 返回 target 处理结果
     return target
 
 
@@ -205,32 +178,25 @@ def build_legacy_ledger_100_xlsx(out_dir: Path) -> Path:
     返回值：
         生成的 legacy_material_ledger_100.xlsx 路径。
     """
-    # 调用 openpyxl.Workbook() 并赋值给 wb
     wb = openpyxl.Workbook()
-    # 设置 ws_rec 的值
     ws_rec = wb.active
     ws_rec.title = "进场记录"
 
     cols = ["单据编号", "进场日期", "项目名称", "供应商", "材料名称", "单位", "数量", "单价", "金额"]
-    # 向列表追加元素（ws_rec.append）
     ws_rec.append(cols)
 
-    # 遍历 range() 中的每一项
     for i in range(1, 101):
         # 前导零文本编号，验证导入与导出不丢前导零
         doc_no = f"00{i:03d}"
-        # 设置 day 的值
         day = ((i - 1) % 28) + 1
         rec_date = f"2026-11-{day:02d}"
         # 故意构造第 50、51 行为完全同值的合法两行记录
         if i in (50, 51):
             ws_rec.append([doc_no if i == 50 else "00050", "2026-11-15", "阳光花园一期", "华东建材", "标准砖", "块", 1000, 0.5, 500.0])
-            # 跳过本次循环，继续处理下一项
             continue
         # 第 100 条故意留空单价与金额，验证缺价存 NULL 不计 0
         if i == 100:
             ws_rec.append([doc_no, rec_date, "阳光花园一期", "北方水泥", "袋装水泥", "吨", 15, None, None])
-            # 跳过本次循环，继续处理下一项
             continue
         ws_rec.append([doc_no, rec_date, "阳光花园一期", "华东建材", "螺纹钢", "吨", 10.0, 3800.0, 38000.0])
 
@@ -246,9 +212,7 @@ def build_legacy_ledger_100_xlsx(out_dir: Path) -> Path:
     target = out_dir / "legacy_material_ledger_100.xlsx"
     # 调用 wb.save
     wb.save(target)
-    # 关闭资源连接（wb.close）
     wb.close()
-    # 返回 target 处理结果
     return target
 
 
@@ -265,21 +229,16 @@ def main() -> None:
     """
     parser = argparse.ArgumentParser(description="生成 FormAgent V2 虚构验收样表")
     parser.add_argument("--out-dir", type=Path, default=Path("./sample_templates"), help="样表输出目录")
-    # 调用 parser.parse_args() 并赋值给 args
     args = parser.parse_args()
 
-    # 调用 args.out_dir.resolve() 并赋值给 out_dir
     out_dir = args.out_dir.resolve()
-    # 确保目标目录存在
     out_dir.mkdir(parents=True, exist_ok=True)
-    # 设置 files 的值
     files = [
         build_material_entry_xlsx(out_dir),
         build_material_entry_docx(out_dir),
         build_expense_reimbursement_xlsx(out_dir),
         build_legacy_ledger_100_xlsx(out_dir),
     ]
-    # 遍历 files 中的每一项
     for f in files:
         print(f"已生成样表：{f}")
 
