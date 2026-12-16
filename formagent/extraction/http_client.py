@@ -59,7 +59,9 @@ class HttpClientPool:
         """
         # 双重检查锁：仅在首次使用或已关闭时重建客户端实例
         if self._client is None or self._client.is_closed:
+            # 进入上下文管理器并自动管理资源生命周期
             with self._lock:
+                # 判断条件 BoolOp 是否成立
                 if self._client is None or self._client.is_closed:
                     # 禁用 trust_env 防止宿主系统 SOCKS 代理环境变量干扰
                     self._client = httpx.Client(
@@ -67,6 +69,7 @@ class HttpClientPool:
                         limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
                         trust_env=False,
                     )
+        # 返回 self._client 处理结果
         return self._client
 
     def close(self) -> None:
@@ -81,6 +84,9 @@ class HttpClientPool:
         """
         # 加锁检查并关闭活跃的 httpx 客户端
         with self._lock:
+            # 判断条件 BoolOp 是否成立
             if self._client is not None and not self._client.is_closed:
+                # 关闭资源连接（self._client.close）
                 self._client.close()
+                # 设置 self._client 的值
                 self._client = None

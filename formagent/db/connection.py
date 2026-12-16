@@ -68,6 +68,7 @@ class DatabaseManager:
         返回值：
             当前单调递增的整数版本号。
         """
+        # 返回 self._cache_epoch 处理结果
         return self._cache_epoch
 
     def bump_cache_epoch(self) -> int:
@@ -80,9 +81,11 @@ class DatabaseManager:
         返回值：
             递增后的最新版本号。
         """
+        # 进入上下文管理器并自动管理资源生命周期
         with self._write_lock:
             # 原子递增版本号
             self._cache_epoch += 1
+            # 返回 self._cache_epoch 处理结果
             return self._cache_epoch
 
     def initialize(self) -> None:
@@ -99,9 +102,11 @@ class DatabaseManager:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         # 读取同目录下的 DDL 脚本
         schema_sql = _SCHEMA_SQL_PATH.read_text(encoding="utf-8")
+        # 进入上下文管理器并自动管理资源生命周期
         with self._write_lock:
             # 打开普通读写连接并设置高超时阈值
             conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
+            # 捕获并处理执行过程中的异常
             try:
                 # 开启 WAL 模式提升并发读性能
                 conn.execute("PRAGMA journal_mode = WAL;")
@@ -129,11 +134,13 @@ class DatabaseManager:
         关键约束：
             发生任何异常时自动 ROLLBACK，正常退出时自动 COMMIT。
         """
+        # 进入上下文管理器并自动管理资源生命周期
         with self._write_lock:
             # 使用手动事务控制（isolation_level=None）以便显式发出 BEGIN IMMEDIATE
             conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
             # 配置 Row 工厂方便按列名读取字段
             conn.row_factory = sqlite3.Row
+            # 捕获并处理执行过程中的异常
             try:
                 # 启用外键与忙等待超时
                 conn.execute("PRAGMA foreign_keys = ON;")
@@ -148,7 +155,9 @@ class DatabaseManager:
                 try:
                     conn.execute("ROLLBACK;")
                 except sqlite3.Error:
+                    # 占位跳过，无额外操作
                     pass
+                # 重新抛出当前捕获的异常
                 raise
             finally:
                 # 无论成败均关闭连接
@@ -170,9 +179,11 @@ class DatabaseManager:
         """
         # 将本地路径转换为标准 file: URI 并附加 ?mode=ro 只读参数
         ro_uri = f"{self.db_path.as_uri()}?mode=ro"
+        # 调用 sqlite3.connect() 并赋值给 conn
         conn = sqlite3.connect(ro_uri, uri=True, timeout=30.0)
         # 配置 Row 工厂方便按列名读取结果
         conn.row_factory = sqlite3.Row
+        # 捕获并处理执行过程中的异常
         try:
             # 显式开启只读模式作为双保险
             conn.execute("PRAGMA query_only = ON;")

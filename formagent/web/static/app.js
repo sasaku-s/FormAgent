@@ -783,7 +783,11 @@
         .map((it) => `<tr><td>${escapeHtml(it.row_index + 1)}</td><td>${escapeHtml(it.material_or_item || "")}</td><td>${escapeHtml(it.quantity ?? "")}</td><td>${escapeHtml(it.unit ?? "")}</td><td>${escapeHtml(it.unit_price ?? "")}</td><td>${escapeHtml(it.amount ?? (it.missing_price ? "缺价" : ""))}</td></tr>`)
         .join("");
       const revRows = (detail.revisions || [])
-        .map((rv) => `<li>[${escapeHtml(rv.created_at)}] ${escapeHtml(rv.action)} - 原因：${escapeHtml(rv.reason)}</li>`)
+        .map((rv) => {
+          const beforeStr = escapeHtml(JSON.stringify(rv.before || {}));
+          const afterStr = escapeHtml(JSON.stringify(rv.after || {}));
+          return `<li><div>[${escapeHtml(rv.created_at)}] <strong>${escapeHtml(rv.action)}</strong> - 原因：${escapeHtml(rv.reason)}</div><div class="muted">修订前：${beforeStr}</div><div class="muted">修订后：${afterStr}</div></li>`;
+        })
         .join("") || "<li>无修订记录</li>";
       modal.innerHTML = `
         <h3>单据详情：${escapeHtml(detail.record_id)}（模板 ${escapeHtml(detail.template_name)} v${escapeHtml(detail.version_no)}）</h3>

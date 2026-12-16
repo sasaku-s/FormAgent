@@ -100,14 +100,20 @@ def _ensure_under_dir(target: Path, allowed_root: Path) -> Path:
     返回值：
         解析后的安全绝对路径。
     """
+    # 调用 target.resolve() 并赋值给 resolved_target
     resolved_target = target.resolve()
+    # 调用 allowed_root.resolve() 并赋值给 resolved_root
     resolved_root = allowed_root.resolve()
+    # 捕获并处理执行过程中的异常
     try:
+        # 调用 resolved_target.relative_to
         resolved_target.relative_to(resolved_root)
     except ValueError as exc:
         raise HTTPException(status_code=403, detail="禁止访问数据目录之外的文件路径。") from exc
+    # 判断条件 BoolOp 是否成立
     if not resolved_target.exists() or not resolved_target.is_file():
         raise HTTPException(status_code=404, detail="目标文件不存在或已被清理。")
+    # 返回 resolved_target 处理结果
     return resolved_target
 
 
@@ -124,23 +130,36 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
     """
     # 使用可变容器持有运行期状态，避免模块级全局变量污染
     state: dict[str, Any] = {}
+    # 调用 load_settings() 并赋值给 init_settings
     init_settings = load_settings(data_dir_override=data_dir_override)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         """应用启动与关闭生命周期钩子：初始化库表、执行恢复并清理连接池。"""
+        # 初始化带类型标注的变量 settings
         settings: Settings = init_settings
+        # 调用 settings.ensure_directories
         settings.ensure_directories()
+        # 调用 DatabaseManager() 并赋值给 db
         db = DatabaseManager(settings.db_path)
+        # 调用 db.initialize
         db.initialize()
+        # 调用 FormRepository() 并赋值给 repo
         repo = FormRepository(db)
+        # 调用 repo.recover_incomplete_records() 并赋值给 recovery_summary
         recovery_summary = repo.recover_incomplete_records(settings.generated_dir, verify_generated_file)
+        # 调用 HttpClientPool() 并赋值给 http_pool
         http_pool = HttpClientPool(timeout=settings.llm_timeout)
+        # 调用 QueryEngine() 并赋值给 query_engine
         query_engine = QueryEngine(repo)
+        # 调用 LegacyImporter() 并赋值给 importer
         importer = LegacyImporter(repo, settings.imports_dir)
+        # 调用 IntegrationService() 并赋值给 integration
         integration = IntegrationService(settings, repo, query_engine, http_pool)
+        # 调用 NoopContextProvider() 并赋值给 context_provider
         context_provider = NoopContextProvider()
 
+        # 调用 state.update
         state.update(
             {
                 "settings": settings,
@@ -154,13 +173,16 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
                 "recovery_summary": recovery_summary,
             }
         )
+        # 捕获并处理执行过程中的异常
         try:
             yield
         finally:
+            # 关闭资源连接（http_pool.close）
             http_pool.close()
 
     app = FastAPI(title="FormAgent", version="0.1.0", lifespan=lifespan)
 
+    # 判断条件 _STATIC_DIR.exists() 是否成立
     if _STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 
@@ -169,6 +191,7 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
     def index_page() -> HTMLResponse:
         """返回统一单页三入口 HTML 页面。"""
         index_file = _STATIC_DIR / "index.html"
+        # 判断条件 UnaryOp 是否成立
         if not index_file.exists():
             return HTMLResponse("<h1>FormAgent</h1><p>静态前端资源未找到。</p>", status_code=404)
         return HTMLResponse(index_file.read_text(encoding="utf-8"))
@@ -178,7 +201,9 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         """返回当前运行模式、数据目录摘要与启动恢复统计（不返回密钥）。"""
         s: Settings = state["settings"]
         db: DatabaseManager = state["db"]
+        # 调用 bool() 并赋值给 llm_ready
         llm_ready = bool(s.llm_enabled and s.llm_base_url and s.llm_api_key and s.llm_model)
+        # 返回 Dict 处理结果
         return {
             "mode": "llm" if llm_ready else "offline",
             "mode_label": f"兼容模型模式（{s.llm_model}）" if llm_ready else "离线规则演示模式 · 零外部发送",
@@ -196,6 +221,7 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
     def update_runtime_llm_config(req: _RuntimeLlmConfigReq) -> dict[str, Any]:
         """在内存中更新可选兼容模型开关与配置（绝不写入磁盘）。"""
         cur: Settings = state["settings"]
+        # 调用 replace() 并赋值给 updated
         updated = replace(
             cur,
             llm_enabled=req.llm_enabled,
@@ -205,6 +231,7 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         )
         state["settings"] = updated
         state["integration"].settings = updated
+        # 返回 get_status() 处理结果
         return get_status()
 
     # ---------- 3.2 模板中心接口 ----------
@@ -219,25 +246,37 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         """上传 .xlsx/.docx 模板，只读封存并返回结构扫描结果与候选绑定。"""
         s: Settings = state["settings"]
         orig_name = file.filename or "template.xlsx"
+        # 进入上下文管理器并自动管理资源生命周期
         with tempfile.NamedTemporaryFile(delete=False, suffix=Path(orig_name).suffix) as tmp:
+            # 调用 shutil.copyfileobj
             shutil.copyfileobj(file.file, tmp)
+            # 调用 Path() 并赋值给 tmp_path
             tmp_path = Path(tmp.name)
+        # 捕获并处理执行过程中的异常
         try:
+            # 调用 scan_template_file() 并赋值给 scan_res
             scan_res = scan_template_file(tmp_path, orig_name, s.templates_dir)
+            # 返回 scan_res.model_dump() 处理结果
             return scan_res.model_dump()
         except ValueError as exc:
+            # 抛出异常 HTTPException()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
+            # 调用 tmp_path.unlink
             tmp_path.unlink(missing_ok=True)
 
     @app.post("/api/templates/preview-render")
     def api_preview_render(req: _PreviewRenderReq) -> dict[str, Any]:
         """按当前绑定配置试填样例，生成试填副本供核对下载。"""
         s: Settings = state["settings"]
+        # 调用 _ensure_under_dir() 并赋值给 orig_path
         orig_path = _ensure_under_dir(Path(req.archived_path), s.templates_dir)
+        # 捕获并处理执行过程中的异常
         try:
+            # 调用 render_preview_copy() 并赋值给 out_path
             out_path = render_preview_copy(orig_path, s.preview_dir, req.spec, req.header, req.items)
         except CapacityExceededError as exc:
+            # 抛出异常 HTTPException()
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"试填失败：{exc}") from exc
@@ -247,8 +286,11 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
     def api_download_preview_file(filename: str) -> FileResponse:
         """下载模板试填预览副本。"""
         s: Settings = state["settings"]
+        # 调用 sanitize_filename() 并赋值给 safe
         safe = sanitize_filename(filename)
+        # 调用 _ensure_under_dir() 并赋值给 file_path
         file_path = _ensure_under_dir(s.preview_dir / safe, s.preview_dir)
+        # 返回 FileResponse() 处理结果
         return FileResponse(path=str(file_path), filename=file_path.name)
 
     @app.post("/api/templates/save")
@@ -259,8 +301,11 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         """保存模板不可变新版本。"""
         s: Settings = state["settings"]
         repo: FormRepository = state["repo"]
+        # 调用 _ensure_under_dir
         _ensure_under_dir(Path(req.archived_path), s.templates_dir)
+        # 捕获并处理执行过程中的异常
         try:
+            # 调用 repo.save_template_version() 并赋值给 res
             res = repo.save_template_version(
                 name=req.name,
                 aliases=req.aliases,
@@ -270,8 +315,10 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
                 spec=req.spec,
                 template_id=template_id,
             )
+            # 返回 res 处理结果
             return res
         except ValueError as exc:
+            # 抛出异常 HTTPException()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # ---------- 3.3 智能填表与两阶段入库接口 ----------
@@ -280,7 +327,9 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         """自然语言提取与多轮补全（严格遵守手改锁与零外传默认策略）。"""
         s: Settings = state["settings"]
         repo: FormRepository = state["repo"]
+        # 调用 repo.get_template_version() 并赋值给 tpl_info
         tpl_info = repo.get_template_version(req.template_id, req.version_id)
+        # 判断条件 UnaryOp 是否成立
         if not tpl_info:
             raise HTTPException(status_code=404, detail="未找到指定模板或版本。")
 
@@ -290,6 +339,7 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         ref_hints = state["context_provider"].lookup_hints(spec, req.user_text)
 
         if req.mode == "llm":
+            # 调用 extract_with_llm() 并赋值给 res
             res = extract_with_llm(
                 settings=s,
                 http_pool=state["http_pool"],
@@ -300,6 +350,7 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
                 current_draft=req.current_draft,
             )
         else:
+            # 调用 extract_offline() 并赋值给 res
             res = extract_offline(
                 template_id=req.template_id,
                 version_id=vid,
@@ -311,8 +362,10 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         # 将非空知识库参考提示追加到返回 notices，避免静默丢弃
         for h in ref_hints or []:
             txt = h.get("excerpt") or h.get("title") or str(h)
+            # 判断条件 txt 是否成立
             if txt:
                 res.notices.append(f"参考提示：{txt}")
+        # 返回 res.model_dump() 处理结果
         return res.model_dump()
 
     @app.post("/api/entry/commit", response_model=CommitRecordResponse)
@@ -320,7 +373,9 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         """两阶段防撕裂正式确认入库与原格式出表（幂等键防连点重复）。"""
         s: Settings = state["settings"]
         repo: FormRepository = state["repo"]
+        # 调用 repo.get_template_version() 并赋值给 tpl_info
         tpl_info = repo.get_template_version(req.draft.template_id, req.draft.version_id)
+        # 判断条件 UnaryOp 是否成立
         if not tpl_info:
             raise HTTPException(status_code=404, detail="未找到草稿关联的模板版本。")
         spec: TemplateSpec = tpl_info["spec"]
@@ -328,26 +383,37 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
 
         # 必填字段提交前校验（不通过返回 422，保留完整草稿供用户补齐）
         missing_errors: list[str] = []
+        # 遍历 spec.header_fields 中的每一项
         for hf in spec.header_fields:
+            # 调用 req.draft.header.get() 并赋值给 raw_v
             raw_v = req.draft.header.get(hf.field_key)
             s_v = "" if raw_v is None else str(raw_v).strip()
             if s_v.startswith("MISSING_YEAR:"):
                 missing_errors.append(f"表头「{hf.label}」日期缺少具体年份，请先补充完整日期")
+            # 判断条件 BoolOp 是否成立
             elif hf.required and not s_v:
                 missing_errors.append(f"必填表头「{hf.label}」不能为空")
+        # 判断条件 spec.detail_table.enabled 是否成立
         if spec.detail_table.enabled:
+            # 设置 req_cols 的值
             req_cols = [c for c in spec.detail_table.columns if c.required and not c.is_formula_col]
+            # 遍历 enumerate() 中的每一项
             for r_idx, row_item in enumerate(req.draft.items, start=1):
+                # 遍历 req_cols 中的每一项
                 for rc in req_cols:
+                    # 调用 row_item.get() 并赋值给 rv
                     rv = row_item.get(rc.field_key)
                     if rv is None or str(rv).strip() == "":
                         missing_errors.append(f"第 {r_idx} 行必填列「{rc.label}」不能为空")
+        # 判断条件 missing_errors 是否成立
         if missing_errors:
             raise HTTPException(status_code=422, detail="；".join(missing_errors))
 
         # 单页凭证容量前置校验：超出上限时阻止建单并保留草稿
         if spec.ledger_mode == "voucher" and spec.detail_table.max_rows is not None:
+            # 判断条件 Compare 是否成立
             if len(req.draft.items) > spec.detail_table.max_rows:
+                # 抛出异常 HTTPException()
                 raise HTTPException(
                     status_code=422,
                     detail=str(CapacityExceededError(len(req.draft.items), spec.detail_table.max_rows)),
@@ -377,6 +443,7 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         rec_id = prep["record_id"]
         # Step 2: 事务外渲染临时副本并回读校验，通过后原子替换落盘
         try:
+            # 调用 render_formal_record() 并赋值给 out_path
             out_path = render_formal_record(
                 orig_template_path=orig_template_path,
                 generated_dir=s.generated_dir,
@@ -392,6 +459,7 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
 
         # Step 3: 推进状态为 committed 并刷新读缓存版本号
         repo.finalize_committed_record(rec_id, str(out_path))
+        # 返回 CommitRecordResponse() 处理结果
         return CommitRecordResponse(
             record_id=rec_id,
             seq_no=prep["seq_no"],
@@ -408,18 +476,24 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
     def api_query_ledger(req: QuerySpec) -> dict[str, Any]:
         """统一受限台账查询入口（网页筛选与导出共用）。"""
         qe: QueryEngine = state["query_engine"]
+        # 捕获并处理执行过程中的异常
         try:
+            # 返回 qe.execute() 处理结果
             return qe.execute(req)
         except ValueError as exc:
+            # 抛出异常 HTTPException()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/records/{record_id}")
     def api_get_record_detail(record_id: str) -> dict[str, Any]:
         """获取单笔单据完整主单、明细与修订历史。"""
         repo: FormRepository = state["repo"]
+        # 调用 repo.get_record_detail() 并赋值给 detail
         detail = repo.get_record_detail(record_id)
+        # 判断条件 UnaryOp 是否成立
         if not detail:
             raise HTTPException(status_code=404, detail="未找到指定单据记录。")
+        # 返回 detail 处理结果
         return detail
 
     @app.get("/api/records/{record_id}/download")
@@ -427,7 +501,9 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         """导出 1：下载单笔原格式生成文件或历史导入原件副本（仅允许已确认记录）。"""
         s: Settings = state["settings"]
         repo: FormRepository = state["repo"]
+        # 调用 repo.get_record_detail() 并赋值给 detail
         detail = repo.get_record_detail(record_id)
+        # 判断条件 UnaryOp 是否成立
         if not detail:
             raise HTTPException(status_code=404, detail="未找到指定单据记录。")
         if detail.get("status") != "committed":
@@ -435,6 +511,7 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         if not detail.get("generated_file_path"):
             raise HTTPException(status_code=404, detail="该单据暂无关联的可下载文件。")
         file_path = _ensure_under_dir(Path(detail["generated_file_path"]), s.data_dir)
+        # 返回 FileResponse() 处理结果
         return FileResponse(path=str(file_path), filename=file_path.name)
 
     @app.get("/api/exports/continuous/{template_id}")
@@ -442,23 +519,30 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         """导出 2：生成并下载标准连续台账全量新副本 (.xlsx)。"""
         s: Settings = state["settings"]
         repo: FormRepository = state["repo"]
+        # 调用 repo.get_template_version() 并赋值给 tpl_info
         tpl_info = repo.get_template_version(template_id)
+        # 判断条件 UnaryOp 是否成立
         if not tpl_info:
             raise HTTPException(status_code=404, detail="未找到指定模板。")
         # 拉取该模板全部 committed 记录用于连续台账全量导出（不截断分页）
         qe: QueryEngine = state["query_engine"]
         q_res = qe.execute(QuerySpec(template_id=template_id, view_mode="records"), paginate=False)
+        # 设置 full_details 的值
         full_details = []
         for r in q_res["matched_records"]:
             d = repo.get_record_detail(r["record_id"])
+            # 判断条件 d 是否成立
             if d:
+                # 向列表追加元素（full_details.append）
                 full_details.append(d)
+        # 调用 export_continuous_ledger_xlsx() 并赋值给 out_path
         out_path = export_continuous_ledger_xlsx(
             exports_dir=s.continuous_exports_dir,
             template_name=tpl_info["name"],
             spec=tpl_info["spec"],
             full_records=full_details,
         )
+        # 返回 FileResponse() 处理结果
         return FileResponse(path=str(out_path), filename=out_path.name)
 
     @app.post("/api/exports/filtered")
@@ -467,17 +551,21 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         s: Settings = state["settings"]
         repo: FormRepository = state["repo"]
         qe: QueryEngine = state["query_engine"]
+        # 调用 repo.get_template_version() 并赋值给 tpl_info
         tpl_info = repo.get_template_version(req.template_id, req.version_id)
+        # 判断条件 UnaryOp 是否成立
         if not tpl_info:
             raise HTTPException(status_code=404, detail="未找到指定模板。")
         # 导出时关闭分页，保证完整导出所有命中记录与明细
         q_res = qe.execute(req, paginate=False)
+        # 调用 export_filtered_report_xlsx() 并赋值给 out_path
         out_path = export_filtered_report_xlsx(
             exports_dir=s.filtered_exports_dir,
             template_name=tpl_info["name"],
             spec=tpl_info["spec"],
             query_result=q_res,
         )
+        # 返回 FileResponse() 处理结果
         return FileResponse(path=str(out_path), filename=out_path.name)
 
     # ---------- 3.5 旧 Excel 续记接口 ----------
@@ -491,14 +579,21 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         """上传旧 Excel 原件并执行只读封存、合计行/前导零识别与重传冲突比对。"""
         importer: LegacyImporter = state["importer"]
         orig_name = file.filename or "legacy.xlsx"
+        # 进入上下文管理器并自动管理资源生命周期
         with tempfile.NamedTemporaryFile(delete=False, suffix=Path(orig_name).suffix) as tmp:
+            # 调用 shutil.copyfileobj
             shutil.copyfileobj(file.file, tmp)
+            # 调用 Path() 并赋值给 tmp_path
             tmp_path = Path(tmp.name)
+        # 捕获并处理执行过程中的异常
         try:
+            # 返回 importer.upload_and_preview() 处理结果
             return importer.upload_and_preview(tmp_path, orig_name, template_id, source_key, sheet_name)
         except ValueError as exc:
+            # 抛出异常 HTTPException()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
+            # 调用 tmp_path.unlink
             tmp_path.unlink(missing_ok=True)
 
     @app.post("/api/legacy/commit")
@@ -506,10 +601,14 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         """确认旧 Excel 新增行与冲突裁决并入库。"""
         s: Settings = state["settings"]
         importer: LegacyImporter = state["importer"]
+        # 调用 _ensure_under_dir
         _ensure_under_dir(Path(req.archive_path), s.imports_dir)
+        # 捕获并处理执行过程中的异常
         try:
+            # 返回 importer.commit_legacy_import() 处理结果
             return importer.commit_legacy_import(req)
         except ValueError as exc:
+            # 抛出异常 HTTPException()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/legacy/batches")
@@ -535,9 +634,12 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
     def api_integration_query(req: QuerySpec) -> dict[str, Any]:
         """受控只读查账接口（只查 committed 记录）。"""
         svc: IntegrationService = state["integration"]
+        # 捕获并处理执行过程中的异常
         try:
+            # 返回 svc.query_ledger() 处理结果
             return svc.query_ledger(req)
         except ValueError as exc:
+            # 抛出异常 HTTPException()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/integration/managed-sources")
@@ -550,11 +652,15 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
     def api_integration_create_draft(req: IntegrationDraftRequest) -> dict[str, Any]:
         """仅生成待人工确认草稿与网页跳转地址，严禁绕过人工确认直接入账。"""
         svc: IntegrationService = state["integration"]
+        # 捕获并处理执行过程中的异常
         try:
+            # 返回 svc.create_draft_handoff() 处理结果
             return svc.create_draft_handoff(req)
         except ValueError as exc:
+            # 抛出异常 HTTPException()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # 返回 app 处理结果
     return app
 
 
