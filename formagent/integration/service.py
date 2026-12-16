@@ -63,6 +63,7 @@ class IntegrationService:
         返回值：
             None。
         """
+        # 绑定配置、仓储、统一查询引擎与可选模型连接池
         self.settings = settings
         self.repo = repo
         self.query_engine = query_engine
@@ -78,10 +79,12 @@ class IntegrationService:
         返回值：
             台账元信息列表。
         """
+        # 仅读取处于启用状态的模板元信息
         templates = self.repo.list_templates(include_inactive=False)
         ledgers: list[dict[str, Any]] = []
         for tpl in templates:
             spec = tpl.get("spec") or {}
+            # 提取表头字段的脱敏语义定义（不含任何业务值）
             header_meta = [
                 {
                     "field_key": f.get("field_key"),
@@ -93,6 +96,7 @@ class IntegrationService:
                 }
                 for f in spec.get("header_fields", [])
             ]
+            # 提取明细列的脱敏语义定义
             detail_cols = [
                 {
                     "field_key": c.get("field_key"),
@@ -104,6 +108,7 @@ class IntegrationService:
                 }
                 for c in (spec.get("detail_table") or {}).get("columns", [])
             ]
+            # 组装单份台账的只读结构契约
             ledgers.append(
                 {
                     "template_id": tpl["template_id"],
@@ -153,10 +158,12 @@ class IntegrationService:
         返回值：
             包含提取草稿、追问列表、网页确认 URL 与 requires_human_confirmation=True 的字典。
         """
+        # 校验目标模板及启用版本是否存在
         tpl_info = self.repo.get_template_version(req.template_id)
         if not tpl_info:
             raise ValueError(f"未找到模板：{req.template_id}")
 
+        # 按调用模式执行结构化草稿提取（默认走离线规则）
         if req.mode == "llm":
             result = extract_with_llm(
                 settings=self.settings,
@@ -175,6 +182,7 @@ class IntegrationService:
                 timezone_name=self.settings.timezone,
             )
 
+        # 显式标记必须由人工在网页端核对确认，绝不允许绕过直接入账
         return {
             "requires_human_confirmation": True,
             "committed": False,

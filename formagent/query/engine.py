@@ -75,27 +75,56 @@ class QueryEngine:
             wl[col.field_key] = ("detail", col.field_type)
         return wl
 
-    def execute(self, spec_req: QuerySpec) -> dict[str, Any]:
+    def _coerce_filter_value(self, raw_val: Any, ftype: str, field_key: str) -> Any:
+        """
+        按字段类型显式转换筛选参数，避免 SQLite REAL 列与 TEXT 参数类型亲和错位。
+
+        参数：
+            raw_val: 调用方传入的筛选值。
+            ftype: 模板字段类型（text / number / integer / date）。
+            field_key: 字段键名（用于错误提示）。
+
+        返回值：
+            转换后的标量参数。
+        """
+        # 数值型必须显式转为 float 或 int，拒绝隐式字符串比较
+        if ftype in ("number", "integer"):
+            if raw_val is None or isinstance(raw_val, bool):
+                raise ValueError(f"数值字段「{field_key}」的筛选值不能为空或布尔值。")
+            try:
+                num = float(str(raw_val).replace(",", "").strip())
+            except ValueError as exc:
+                raise ValueError(f"数值字段「{field_key}」的筛选值「{raw_val}」不是合法数字。") from exc
+            return int(num) if ftype == "integer" else num
+        # 日期与文本统一按去空白字符串处理
+        return "" if raw_val is None else str(raw_val).strip()
+
+    def execute(self, spec_req: QuerySpec, paginate: bool = True) -> dict[str, Any]:
         """
         执行统一受限查询并返回单据视图、明细视图、分单位汇总与版本差异报告。
 
         参数：
             spec_req: 经过 Pydantic 校验的 QuerySpec 请求。
+            paginate: 是否按 page/page_size 分页（导出场景传 False 以避免截断）。
 
         返回值：
             结构化查询响应字典。
         """
+        # 查询模板及对应版本规格（不传 version_id 时取当前启用版本）
         tpl_info = self.repo.get_template_version(spec_req.template_id, spec_req.version_id)
         if not tpl_info:
             raise ValueError(f"未找到模板或指定版本：{spec_req.template_id}")
         tpl_spec: TemplateSpec = tpl_info["spec"]
+        # 构建字段白名单，防止未声明字段注入查询
         whitelist = self._build_field_whitelist(tpl_spec)
+        # 记录本次查询时的缓存版本号，保证读取到最新已确认数据
         observed_epoch = self.repo.db.cache_epoch
 
-        # 1. 构建参数化 WHERE 子句（强制 status = 'committed'）
+        # 1. 构建参数化 WHERE 子句（强制只查 status = 'committed' 正式记录）
         where_clauses: list[str] = ["r.template_id = ?", "r.status = 'committed'"]
         params: list[Any] = [spec_req.template_id]
 
+        # 按需追加指定版本、业务日期区间、来源类型与关键词模糊匹配条件
         if spec_req.version_id:
             where_clauses.append("r.version_id = ?")
             params.append(spec_req.version_id)
@@ -127,35 +156,43 @@ class QueryEngine:
             scope_cond = "fv.record_id = r.record_id" if scope == "header" else "fv.item_id = li.item_id"
 
             if flt.op == "eq":
+                # 按字段类型转换参数，确保数值比较准确
+                coerced = self._coerce_filter_value(flt.value, ftype, flt.field_key)
                 where_clauses.append(
                     f"EXISTS (SELECT 1 FROM record_field_values fv WHERE {scope_cond} AND fv.field_key = ? AND {val_col} = ?)"
                 )
-                params.extend([flt.field_key, flt.value])
+                params.extend([flt.field_key, coerced])
             elif flt.op == "contains":
+                # contains 始终对文本索引做模糊匹配
+                kw_val = "" if flt.value is None else str(flt.value).strip()
                 where_clauses.append(
                     f"EXISTS (SELECT 1 FROM record_field_values fv WHERE {scope_cond} AND fv.field_key = ? AND COALESCE(fv.value_text, '') LIKE ?)"
                 )
-                params.extend([flt.field_key, f"%{flt.value}%"])
+                params.extend([flt.field_key, f"%{kw_val}%"])
             elif flt.op == "gte":
+                coerced = self._coerce_filter_value(flt.value, ftype, flt.field_key)
                 where_clauses.append(
                     f"EXISTS (SELECT 1 FROM record_field_values fv WHERE {scope_cond} AND fv.field_key = ? AND {val_col} >= ?)"
                 )
-                params.extend([flt.field_key, flt.value])
+                params.extend([flt.field_key, coerced])
             elif flt.op == "lte":
+                coerced = self._coerce_filter_value(flt.value, ftype, flt.field_key)
                 where_clauses.append(
                     f"EXISTS (SELECT 1 FROM record_field_values fv WHERE {scope_cond} AND fv.field_key = ? AND {val_col} <= ?)"
                 )
-                params.extend([flt.field_key, flt.value])
+                params.extend([flt.field_key, coerced])
             elif flt.op == "in":
-                vals = flt.value if isinstance(flt.value, list) else [flt.value]
-                if not vals:
+                raw_vals = flt.value if isinstance(flt.value, list) else [flt.value]
+                if not raw_vals:
                     continue
-                ph = ",".join("?" for _ in vals)
+                # 对 IN 列表逐元素执行类型转换
+                coerced_vals = [self._coerce_filter_value(v, ftype, flt.field_key) for v in raw_vals]
+                ph = ",".join("?" for _ in coerced_vals)
                 where_clauses.append(
                     f"EXISTS (SELECT 1 FROM record_field_values fv WHERE {scope_cond} AND fv.field_key = ? AND {val_col} IN ({ph}))"
                 )
                 params.append(flt.field_key)
-                params.extend(vals)
+                params.extend(coerced_vals)
 
         where_sql = " AND ".join(where_clauses)
         compiled_sql = f"""
@@ -196,10 +233,11 @@ class QueryEngine:
         # 二次静态纵深审计（即使参数化编译后也必须过 AST 闸门）
         assert_readonly_sql(compiled_sql)
 
+        # 通过严格只读连接（mode=ro + query_only=ON）执行查询
         with self.repo.db.read_connection() as conn:
             rows = conn.execute(compiled_sql, params).fetchall()
 
-        # 3. 检查命中记录中是否存在不兼容的模板版本口径
+        # 3. 检查命中记录中是否存在不兼容的模板版本口径，并分版本独立累计金额与分单位数量
         compat_versions: dict[str, dict[str, Any]] = {}
         for row in rows:
             ckey = row["schema_compatibility_key"]
@@ -210,12 +248,27 @@ class QueryEngine:
                     "version_no": row["version_no"],
                     "record_ids": set(),
                     "matched_item_count": 0,
+                    "matched_total_amount": 0.0,
+                    "has_amount": False,
+                    "unit_qty_map": {},
                 }
-            compat_versions[ckey]["record_ids"].add(row["record_id"])
+            bucket = compat_versions[ckey]
+            bucket["record_ids"].add(row["record_id"])
             if row["item_id"] is not None:
-                compat_versions[ckey]["matched_item_count"] += 1
+                bucket["matched_item_count"] += 1
+                if row["amount"] is not None:
+                    bucket["matched_total_amount"] = round(bucket["matched_total_amount"] + float(row["amount"]), 4)
+                    bucket["has_amount"] = True
+                if row["quantity"] is not None:
+                    u_key = row["unit"] or "未标单位"
+                    bucket["unit_qty_map"][u_key] = round(bucket["unit_qty_map"].get(u_key, 0.0) + float(row["quantity"]), 4)
 
         has_incompatible_versions = len(compat_versions) > 1
+        version_incompatibility_notice = (
+            "命中记录包含字段/单位口径不兼容的多个模板版本，已按版本分别统计，未强行跨版本合并金额与数量。"
+            if has_incompatible_versions
+            else None
+        )
         version_breakdown = [
             {
                 "schema_compatibility_key": v["schema_compatibility_key"],
@@ -223,6 +276,11 @@ class QueryEngine:
                 "version_no": v["version_no"],
                 "distinct_record_count": len(v["record_ids"]),
                 "matched_item_count": v["matched_item_count"],
+                "matched_total_amount": v["matched_total_amount"] if v["has_amount"] else None,
+                "unit_aggregates": [
+                    {"unit": u, "total_quantity": q}
+                    for u, q in v["unit_qty_map"].items()
+                ],
             }
             for v in compat_versions.values()
         ]
@@ -319,19 +377,30 @@ class QueryEngine:
                 for b in buckets.values()
             ]
 
-        # 6. 分页切片（仅影响列表展示，上方 summary 仍反映全量匹配范围）
-        start = (spec_req.page - 1) * spec_req.page_size
-        end = start + spec_req.page_size
-        paged_records = matched_records[start:end] if spec_req.view_mode == "records" else matched_records
-        paged_items = matched_items[start:end] if spec_req.view_mode == "line_items" else matched_items
+        # 6. 分页切片（导出模式 paginate=False 时返回完整命中集，避免超过 500 条被静默截断）
+        if paginate:
+            start = (spec_req.page - 1) * spec_req.page_size
+            end = start + spec_req.page_size
+            paged_records = matched_records[start:end] if spec_req.view_mode == "records" else matched_records
+            paged_items = matched_items[start:end] if spec_req.view_mode == "line_items" else matched_items
+        else:
+            paged_records = matched_records
+            paged_items = matched_items
 
-        # 汇总去重整单参考金额（仅在非跨版本口径冲突时提供参考）
+        # 汇总去重整单参考金额（存在不兼容版本时严禁强行跨版本合并金额与数量）
         distinct_whole_sum = 0.0
         has_whole = False
         for rec in matched_records:
             if rec["computed_total_amount"] is not None:
                 distinct_whole_sum += float(rec["computed_total_amount"])
                 has_whole = True
+
+        top_whole_amount = None if has_incompatible_versions else (round(distinct_whole_sum, 4) if has_whole else None)
+        top_matched_amount = None if has_incompatible_versions else (round(matched_total_amt, 4) if has_any_matched_amt else None)
+        top_unit_aggs = [] if has_incompatible_versions else [
+            {"unit": u, "total_quantity": q}
+            for u, q in unit_qty_map.items()
+        ]
 
         return {
             "cache_epoch": observed_epoch,
@@ -340,17 +409,15 @@ class QueryEngine:
             "view_mode": spec_req.view_mode,
             "has_records": len(matched_records) > 0,
             "has_incompatible_versions": has_incompatible_versions,
+            "version_incompatibility_notice": version_incompatibility_notice,
             "version_breakdown": version_breakdown,
             "summary": {
                 "distinct_record_count": len(matched_records),
                 "matched_item_count": len(matched_items),
-                "distinct_whole_records_amount": round(distinct_whole_sum, 4) if has_whole else None,
-                "matched_total_amount": round(matched_total_amt, 4) if has_any_matched_amt else None,
+                "distinct_whole_records_amount": top_whole_amount,
+                "matched_total_amount": top_matched_amount,
                 "missing_price_rows": missing_price_rows,
-                "unit_aggregates": [
-                    {"unit": u, "total_quantity": q}
-                    for u, q in unit_qty_map.items()
-                ],
+                "unit_aggregates": top_unit_aggs,
                 "grouped_summary": grouped_summary,
             },
             "matched_records": paged_records,

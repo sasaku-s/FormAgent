@@ -359,13 +359,24 @@ def _scan_docx(file_path: Path, orig_sha256: str) -> TemplateScanResult:
     if "w:txbxContent" in body_xml or "v:shape" in body_xml:
         warnings.append("检测到文本框或浮动图形对象，首版仅支持正文段落与常规表格中的占位符。")
 
-    # 根据占位符与表格生成候选规格
+    # 根据占位符与表格生成候选规格（对纯中文占位符生成唯一去重 field_key）
     suggested_headers: list[HeaderFieldSpec] = []
-    for ph in placeholders:
+    used_header_keys: set[str] = set()
+    for idx, ph in enumerate(placeholders, start=1):
+        # 推断该占位符的数据类型与语义角色
         ftype, srole = _infer_semantic_from_label(ph)
+        # 仅保留字母数字下划线作为候选键；纯中文清洗后为空或重复时回退为 ph_{idx}
+        raw_key = re.sub(r"[^A-Za-z0-9_]", "_", ph).strip("_").lower()
+        if not raw_key or not re.search(r"[a-z0-9]", raw_key) or raw_key in used_header_keys:
+            cand_key = f"ph_{idx}"
+            while cand_key in used_header_keys:
+                cand_key = f"{cand_key}_dup"
+        else:
+            cand_key = raw_key
+        used_header_keys.add(cand_key)
         suggested_headers.append(
             HeaderFieldSpec(
-                field_key=re.sub(r"[^A-Za-z0-9_]", "_", ph).lower() or "field",
+                field_key=cand_key,
                 label=ph,
                 aliases=[ph],
                 field_type=ftype,  # type: ignore[arg-type]

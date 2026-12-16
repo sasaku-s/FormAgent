@@ -239,8 +239,11 @@ class FormRepository:
         返回值：
             包含 template_id、version_id、version_no 与 schema_compatibility_key 的字典。
         """
+        # 先初始化目标文件与临时文件路径，确保异常时能清理半截临时文件
         now = utc_now_iso()
+        # 计算本次模板绑定规格的统计口径兼容性指纹
         compat_key = compute_schema_compatibility_key(spec)
+        # 序列化规格与别称列表为 JSON 字符串
         spec_json = spec.model_dump_json()
         aliases_json = json.dumps(aliases, ensure_ascii=False)
 
@@ -254,14 +257,14 @@ class FormRepository:
                 if not existing:
                     raise ValueError(f"未找到模板：{template_id}")
                 tid = template_id
-                # 计算递增版本号（max(version_no) + 1）
+                # 计算递增版本号（max(version_no) + 1），历史版本保持不可变
                 row = conn.execute(
                     "SELECT COALESCE(MAX(version_no), 0) AS max_no FROM template_versions WHERE template_id = ?",
                     (tid,),
                 ).fetchone()
                 version_no = int(row["max_no"]) + 1
             else:
-                # 新建模板主记录
+                # 新建模板主记录，初始版本号设为 1
                 tid = f"tpl_{uuid.uuid4().hex[:12]}"
                 version_no = 1
                 conn.execute(
@@ -505,10 +508,14 @@ class FormRepository:
                 # 若明细无独立单位列，尝试取数量列配置的默认单位
                 qty_col = next((c for c in spec.detail_table.columns if c.semantic_role == "quantity"), None)
                 unit_val = qty_col.unit if qty_col else None
-            biz_key_val = row_data.get(role_to_key.get("business_key", ""))
+            # 提取业务主键时同时兜底明细行与表头，与旧表导入比对保持同源
+            biz_col_key = role_to_key.get("business_key", "")
+            biz_key_val = row_data.get(biz_col_key) if row_data.get(biz_col_key) is not None else header.get(biz_col_key)
+            # 读取旧表原行号（若存在）
             src_row_no = source_row_nos[idx] if source_row_nos and idx < len(source_row_nos) else None
 
-            row_fp = compute_row_fingerprint(row_data)
+            # 统一使用「表头 + 明细」联合指纹，确保与旧 Excel 预览比对 100% 同源
+            row_fp = compute_row_fingerprint({**header, **row_data})
             cursor = conn.execute(
                 """
                 INSERT INTO form_line_items (
@@ -654,8 +661,11 @@ class FormRepository:
                     "missing_price_count": missing_cnt,
                 }
 
-            # 全新提交：分配递增流水号与 record_id
-            seq_row = conn.execute("SELECT COALESCE(MAX(seq_no), 0) AS max_seq FROM form_records").fetchone()
+            # 全新提交：按当前模板维度分配独立递增流水号与唯一 record_id
+            seq_row = conn.execute(
+                "SELECT COALESCE(MAX(seq_no), 0) AS max_seq FROM form_records WHERE template_id = ?",
+                (draft.template_id,),
+            ).fetchone()
             seq_no = int(seq_row["max_seq"]) + 1
             record_id = f"rec_{uuid.uuid4().hex[:12]}"
 
@@ -784,8 +794,9 @@ class FormRepository:
         """
         cleaned_tmp = 0
         if generated_dir.exists():
-            # 清理所有半截临时文件，避免残留孤儿文件占用磁盘
-            for tmp_file in generated_dir.glob("*.tmp"):
+            # 清理所有半截临时文件（同时兼容 *.tmp.* 与 *.tmp 两种命名）
+            tmp_candidates = list(generated_dir.glob("*.tmp.*")) + list(generated_dir.glob("*.tmp"))
+            for tmp_file in set(tmp_candidates):
                 try:
                     tmp_file.unlink(missing_ok=True)
                     cleaned_tmp += 1
@@ -808,7 +819,12 @@ class FormRepository:
                 if row["generated_file_path"] and Path(row["generated_file_path"]).exists():
                     candidate = Path(row["generated_file_path"])
                 elif generated_dir.exists():
-                    matches = [p for p in generated_dir.glob(f"{rec_id}_*") if not p.name.endswith(".tmp")]
+                    # 排除所有临时文件，只匹配已正式落盘的目标文件
+                    matches = [
+                        p
+                        for p in generated_dir.glob(f"{rec_id}_*")
+                        if ".tmp." not in p.name and not p.name.endswith(".tmp")
+                    ]
                     if matches:
                         candidate = matches[0]
 
@@ -883,6 +899,7 @@ class FormRepository:
         返回值：
             完整记录详情字典，找不到返回 None。
         """
+        # 走严格只读连接查询单据主表、明细行及全部修订审计记录
         with self.db.read_connection() as conn:
             rec = conn.execute(
                 """
@@ -897,10 +914,12 @@ class FormRepository:
             if not rec:
                 return None
 
+            # 按行序升序读取关联明细行
             items = conn.execute(
                 "SELECT * FROM form_line_items WHERE record_id = ? ORDER BY row_index ASC",
                 (record_id,),
             ).fetchall()
+            # 按时间倒序读取该单据全部修订历史
             revisions = conn.execute(
                 "SELECT * FROM record_revisions WHERE record_id = ? ORDER BY created_at DESC",
                 (record_id,),

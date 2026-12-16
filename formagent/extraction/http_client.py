@@ -40,8 +40,11 @@ class HttpClientPool:
         返回值：
             None。
         """
+        # 保存安全下限为 1 秒的请求超时阈值
         self._timeout = max(1.0, float(timeout))
+        # 创建互斥锁，防止并发首次调用时重复创建连接池
         self._lock = threading.Lock()
+        # 懒加载占位，未开启模型时保持为 None
         self._client: httpx.Client | None = None
 
     def get_client(self) -> httpx.Client:
@@ -54,9 +57,11 @@ class HttpClientPool:
         返回值：
             可复用的 httpx.Client 实例。
         """
+        # 双重检查锁：仅在首次使用或已关闭时重建客户端实例
         if self._client is None or self._client.is_closed:
             with self._lock:
                 if self._client is None or self._client.is_closed:
+                    # 禁用 trust_env 防止宿主系统 SOCKS 代理环境变量干扰
                     self._client = httpx.Client(
                         timeout=httpx.Timeout(self._timeout),
                         limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
@@ -74,6 +79,7 @@ class HttpClientPool:
         返回值：
             None。
         """
+        # 加锁检查并关闭活跃的 httpx 客户端
         with self._lock:
             if self._client is not None and not self._client.is_closed:
                 self._client.close()

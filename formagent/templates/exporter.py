@@ -50,9 +50,11 @@ def _set_cell_preserve_text(cell: Any, value: Any, field_type: str = "text") -> 
     返回值：
         None。
     """
+    # 空字符串或 None 直接留空，严禁填 0
     if value is None or (isinstance(value, str) and value.strip() == ""):
         cell.value = None
         return
+    # 数值或整数列按数值类型写入，确保 Excel SUM 公式可正常求值
     if field_type in ("number", "integer"):
         try:
             cell.value = int(float(value)) if field_type == "integer" else float(value)
@@ -62,6 +64,7 @@ def _set_cell_preserve_text(cell: Any, value: Any, field_type: str = "text") -> 
     # 文本与日期统一按字符串写入，防止 00123 丢失前导零
     cell.value = str(value)
     if field_type == "text":
+        # 显式设为文本格式 @
         cell.number_format = "@"
 
 
@@ -126,10 +129,13 @@ def export_continuous_ledger_xlsx(
     返回值：
         生成的连续台账 .xlsx 文件绝对路径。
     """
+    # 确保导出目录存在
     exports_dir.mkdir(parents=True, exist_ok=True)
+    # 临时文件将 .tmp 置于真实扩展名之前，确保 openpyxl 正常写入与识别
     target = exports_dir / f"continuous_ledger_{uuid.uuid4().hex[:10]}.xlsx"
-    tmp_path = exports_dir / f"{target.name}.tmp"
+    tmp_path = exports_dir / f"{target.stem}.tmp.xlsx"
 
+    # 创建新工作簿并命名主工作表为「连续台账」
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "连续台账"
@@ -139,6 +145,7 @@ def export_continuous_ledger_xlsx(
     header_fields = spec.header_fields
     detail_cols = spec.detail_table.columns if spec.detail_table.enabled else []
 
+    # 写入首行表头并套用统一表头样式
     all_titles = (
         trace_headers
         + [hf.label for hf in header_fields]
@@ -147,6 +154,7 @@ def export_continuous_ledger_xlsx(
     ws.append(all_titles)
     _style_header_row(ws, len(all_titles))
 
+    # 游标从第 2 行开始逐条写入已确认记录
     row_cursor = 2
     unit_totals: dict[str, float] = {}
     missing_price_rows = 0
@@ -154,6 +162,7 @@ def export_continuous_ledger_xlsx(
     for rec in full_records:
         hdr = rec.get("header") or {}
         items = rec.get("items") or []
+        # 将内部 source_type 映射为直观中文来源标识
         src_type_label = {
             "agent_entry": "系统新增",
             "legacy_import": "历史导入",
@@ -165,6 +174,7 @@ def export_continuous_ledger_xlsx(
         for it in rows_to_emit:
             row_data = it.get("row_data") or {}
             col_pos = 1
+            # 写入 6 个系统追溯列
             trace_vals = [
                 (rec.get("seq_no"), "integer"),
                 (rec.get("record_id"), "text"),
@@ -177,16 +187,18 @@ def export_continuous_ledger_xlsx(
                 _set_cell_preserve_text(ws.cell(row=row_cursor, column=col_pos), val, ftype)
                 col_pos += 1
 
+            # 写入模板全部自定义表头字段
             for hf in header_fields:
                 _set_cell_preserve_text(ws.cell(row=row_cursor, column=col_pos), hdr.get(hf.field_key), hf.field_type)
                 col_pos += 1
 
+            # 写入模板全部明细业务列（金额优先取后端核验计算值）
             for col in detail_cols:
                 cell_val = it.get("amount") if (col.semantic_role == "amount" and it.get("amount") is not None) else row_data.get(col.field_key)
                 _set_cell_preserve_text(ws.cell(row=row_cursor, column=col_pos), cell_val, col.field_type)
                 col_pos += 1
 
-            # 统计分单位数量与缺价行数
+            # 统计分单位数量与缺价行数（严禁跨单位合并）
             if it.get("missing_price"):
                 missing_price_rows += 1
             qty = it.get("quantity")
@@ -249,9 +261,11 @@ def export_filtered_report_xlsx(
     返回值：
         生成的双 Sheet .xlsx 文件绝对路径。
     """
+    # 确保筛选报表导出目录存在
     exports_dir.mkdir(parents=True, exist_ok=True)
+    # 临时文件将 .tmp 置于真实扩展名之前
     target = exports_dir / f"filtered_report_{uuid.uuid4().hex[:10]}.xlsx"
-    tmp_path = exports_dir / f"{target.name}.tmp"
+    tmp_path = exports_dir / f"{target.stem}.tmp.xlsx"
 
     wb = openpyxl.Workbook()
 

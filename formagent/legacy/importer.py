@@ -272,14 +272,14 @@ class LegacyImporter:
                     (template_id, src_row["source_id"], file_sha256),
                 ).fetchone()
 
-            # 统计该 (template_id, source_sheet) 已存 committed 行的指纹多重集与业务键映射
+            # 严格按当前工作表 (template_id + source_sheet) 过滤既有 committed 行，绝不串表
             existing_items = conn.execute(
                 """
                 SELECT li.row_fingerprint, li.business_key, li.record_id, li.row_json, r.header_json
                 FROM form_line_items li
                 JOIN form_records r ON r.record_id = li.record_id
                 WHERE r.template_id = ? AND r.status = 'committed'
-                  AND (r.source_sheet = ? OR r.source_type = 'legacy_import')
+                  AND r.source_sheet = ?
                 """,
                 (template_id, target_sheet),
             ).fetchall()
@@ -381,8 +381,12 @@ class LegacyImporter:
         spec: TemplateSpec = tpl_info["spec"]
         version_id = tpl_info["version_id"]
 
-        # 重新从只读封存原件按选定工作表解析，确保提交数据与封存文件一致
-        archived_path = Path(req.archive_path)
+        # 重新从只读封存原件按选定工作表解析，并显式校验路径位于 imports_dir 内防穿越
+        archived_path = Path(req.archive_path).resolve()
+        try:
+            archived_path.relative_to(self.imports_dir)
+        except ValueError as exc:
+            raise ValueError("非法的原件归档路径，禁止越权访问。") from exc
         if not archived_path.exists():
             raise ValueError("封存的原文件不存在，请重新上传预览。")
 
@@ -500,7 +504,11 @@ class LegacyImporter:
                 ),
             )
 
-            seq_row = conn.execute("SELECT COALESCE(MAX(seq_no), 0) AS max_seq FROM form_records").fetchone()
+            # 按当前模板维度查询最大流水号，避免跨模板串号
+            seq_row = conn.execute(
+                "SELECT COALESCE(MAX(seq_no), 0) AS max_seq FROM form_records WHERE template_id = ?",
+                (req.template_id,),
+            ).fetchone()
             next_seq = int(seq_row["max_seq"]) + 1
 
             imported_cnt = 0
@@ -608,14 +616,24 @@ class LegacyImporter:
                     [row_obj["detail"]],
                     source_row_nos=[row_obj["source_row_no"]],
                 )
+                # 同步从新表头提取 record_date 与 primary_subject，确保筛选与列表不读到旧值
+                new_rec_date = target_rec["record_date"]
+                new_subj = target_rec["primary_subject"]
+                for hf in spec.header_fields:
+                    if hf.semantic_role == "date" and row_obj["header"].get(hf.field_key) is not None:
+                        new_rec_date = str(row_obj["header"][hf.field_key]).strip()[:10]
+                    if hf.semantic_role == "subject" and row_obj["header"].get(hf.field_key) is not None:
+                        new_subj = str(row_obj["header"][hf.field_key]).strip()
                 conn.execute(
                     """
                     UPDATE form_records
-                    SET source_type = 'manual_revision', header_json = ?,
-                        computed_total_amount = ?, missing_price_count = ?, updated_at = ?
+                    SET source_type = 'manual_revision', record_date = ?, primary_subject = ?,
+                        header_json = ?, computed_total_amount = ?, missing_price_count = ?, updated_at = ?
                     WHERE record_id = ?
                     """,
                     (
+                        new_rec_date,
+                        new_subj,
                         json.dumps(row_obj["header"], ensure_ascii=False),
                         comp_total,
                         miss_cnt,

@@ -286,8 +286,8 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
 
         spec: TemplateSpec = tpl_info["spec"]
         vid: str = tpl_info["version_id"]
-        # 调用预留只读知识库钩子（首版为空实现）
-        _hints = state["context_provider"].lookup_hints(spec, req.user_text)
+        # 调用预留只读知识库钩子（首版为空实现，有返回提示时拼入 notices）
+        ref_hints = state["context_provider"].lookup_hints(spec, req.user_text)
 
         if req.mode == "llm":
             res = extract_with_llm(
@@ -308,6 +308,11 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
                 current_draft=req.current_draft,
                 timezone_name=s.timezone,
             )
+        # 将非空知识库参考提示追加到返回 notices，避免静默丢弃
+        for h in ref_hints or []:
+            txt = h.get("excerpt") or h.get("title") or str(h)
+            if txt:
+                res.notices.append(f"参考提示：{txt}")
         return res.model_dump()
 
     @app.post("/api/entry/commit", response_model=CommitRecordResponse)
@@ -320,6 +325,25 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="未找到草稿关联的模板版本。")
         spec: TemplateSpec = tpl_info["spec"]
         orig_template_path = _ensure_under_dir(Path(tpl_info["orig_file_path"]), s.templates_dir)
+
+        # 必填字段提交前校验（不通过返回 422，保留完整草稿供用户补齐）
+        missing_errors: list[str] = []
+        for hf in spec.header_fields:
+            raw_v = req.draft.header.get(hf.field_key)
+            s_v = "" if raw_v is None else str(raw_v).strip()
+            if s_v.startswith("MISSING_YEAR:"):
+                missing_errors.append(f"表头「{hf.label}」日期缺少具体年份，请先补充完整日期")
+            elif hf.required and not s_v:
+                missing_errors.append(f"必填表头「{hf.label}」不能为空")
+        if spec.detail_table.enabled:
+            req_cols = [c for c in spec.detail_table.columns if c.required and not c.is_formula_col]
+            for r_idx, row_item in enumerate(req.draft.items, start=1):
+                for rc in req_cols:
+                    rv = row_item.get(rc.field_key)
+                    if rv is None or str(rv).strip() == "":
+                        missing_errors.append(f"第 {r_idx} 行必填列「{rc.label}」不能为空")
+        if missing_errors:
+            raise HTTPException(status_code=422, detail="；".join(missing_errors))
 
         # 单页凭证容量前置校验：超出上限时阻止建单并保留草稿
         if spec.ledger_mode == "voucher" and spec.detail_table.max_rows is not None:
@@ -338,6 +362,7 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
             extractor_mode=req.extractor_mode,
         )
         if prep["action"] == "replay":
+            # 命中历史已确认记录，直接幂等重放，绝不重复出表或入账
             return CommitRecordResponse(
                 record_id=prep["record_id"],
                 seq_no=prep["seq_no"],
@@ -361,6 +386,7 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
                 items=req.draft.items,
             )
         except Exception as exc:
+            # 渲染或回读失败时将占位记录标记为 failed，保留草稿供同一幂等键重试
             repo.mark_record_failed(rec_id, str(exc))
             raise HTTPException(status_code=500, detail=f"出表失败（草稿已保留可重试）：{exc}") from exc
 
@@ -398,11 +424,15 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
 
     @app.get("/api/records/{record_id}/download")
     def api_download_record_file(record_id: str) -> FileResponse:
-        """导出 1：下载单笔原格式生成文件或历史导入原件副本。"""
+        """导出 1：下载单笔原格式生成文件或历史导入原件副本（仅允许已确认记录）。"""
         s: Settings = state["settings"]
         repo: FormRepository = state["repo"]
         detail = repo.get_record_detail(record_id)
-        if not detail or not detail.get("generated_file_path"):
+        if not detail:
+            raise HTTPException(status_code=404, detail="未找到指定单据记录。")
+        if detail.get("status") != "committed":
+            raise HTTPException(status_code=409, detail=f"单据当前状态为 {detail.get('status')}，未确认完成前禁止下载。")
+        if not detail.get("generated_file_path"):
             raise HTTPException(status_code=404, detail="该单据暂无关联的可下载文件。")
         file_path = _ensure_under_dir(Path(detail["generated_file_path"]), s.data_dir)
         return FileResponse(path=str(file_path), filename=file_path.name)
@@ -415,9 +445,9 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         tpl_info = repo.get_template_version(template_id)
         if not tpl_info:
             raise HTTPException(status_code=404, detail="未找到指定模板。")
-        # 拉取该模板全部 committed 记录用于连续台账全量导出
+        # 拉取该模板全部 committed 记录用于连续台账全量导出（不截断分页）
         qe: QueryEngine = state["query_engine"]
-        q_res = qe.execute(QuerySpec(template_id=template_id, view_mode="records", page=1, page_size=500))
+        q_res = qe.execute(QuerySpec(template_id=template_id, view_mode="records"), paginate=False)
         full_details = []
         for r in q_res["matched_records"]:
             d = repo.get_record_detail(r["record_id"])
@@ -440,9 +470,8 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         tpl_info = repo.get_template_version(req.template_id, req.version_id)
         if not tpl_info:
             raise HTTPException(status_code=404, detail="未找到指定模板。")
-        # 导出时放开单页限制获取全部命中集（上限 500 护栏内完整导出）
-        export_req = req.model_copy(update={"page": 1, "page_size": 500})
-        q_res = qe.execute(export_req)
+        # 导出时关闭分页，保证完整导出所有命中记录与明细
+        q_res = qe.execute(req, paginate=False)
         out_path = export_filtered_report_xlsx(
             exports_dir=s.filtered_exports_dir,
             template_name=tpl_info["name"],

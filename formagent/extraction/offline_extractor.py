@@ -343,16 +343,25 @@ def compute_draft_totals(draft: DraftPayload, spec: TemplateSpec) -> tuple[float
     has_amount = False
     missing_cnt = 0
     has_price_cfg = ("unit_price" in role_col) or ("amount" in role_col)
+    # 读取已被人工手动修改并锁定的明细单元格集合
+    locked_cells = set(draft.manually_edited_item_cells)
+    amt_key = role_col.get("amount", "")
 
-    for row in draft.items:
+    for idx, row in enumerate(draft.items):
         qty = _to_float_or_none(row.get(role_col.get("quantity", "")))
         price = _to_float_or_none(row.get(role_col.get("unit_price", "")))
-        explicit_amt = _to_float_or_none(row.get(role_col.get("amount", "")))
-        if qty is not None and price is not None:
-            amt: float | None = round(qty * price, 4)
-            # 若存在金额列且未被人工锁定，同步刷新试算金额供前端预览
-            if "amount" in role_col:
-                row[role_col["amount"]] = amt
+        explicit_amt = _to_float_or_none(row.get(amt_key))
+        # 判断当前行的金额格是否被人工手改锁定
+        amt_locked = bool(amt_key and f"{idx}.{amt_key}" in locked_cells)
+
+        if amt_locked:
+            # 严格遵守手改优先原则：不覆盖人工锁定金额，直接以锁定值参与试算
+            amt: float | None = round(explicit_amt, 4) if explicit_amt is not None else None
+        elif qty is not None and price is not None:
+            amt = round(qty * price, 4)
+            # 仅在金额格未被人工锁定时同步刷新试算金额
+            if amt_key:
+                row[amt_key] = amt
         else:
             amt = round(explicit_amt, 4) if explicit_amt is not None else None
 

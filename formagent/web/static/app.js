@@ -18,6 +18,16 @@
     return "idem_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 10);
   }
 
+  // 统一 HTML 安全转义函数，杜绝 DOM XSS 与表格结构破坏
+  function escapeHtml(val) {
+    return String(val ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
   async function apiFetch(url, options = {}) {
     const resp = await fetch(url, options);
     const contentType = resp.headers.get("content-type") || "";
@@ -213,7 +223,7 @@
       const warnBox = document.getElementById("tpl-warnings");
       if (scan.warnings && scan.warnings.length) {
         warnBox.classList.remove("hidden");
-        warnBox.innerHTML = "<strong>结构预警：</strong>" + scan.warnings.join("；");
+        warnBox.innerHTML = "<strong>结构预警：</strong>" + scan.warnings.map(escapeHtml).join("；");
       } else {
         warnBox.classList.add("hidden");
       }
@@ -222,19 +232,21 @@
       if (scan.file_type === "xlsx") {
         const firstSheet = scan.sheet_names[0];
         const grid = (scan.excel_grids && scan.excel_grids[firstSheet]) || [];
-        let html = `<p class="muted">工作表：${firstSheet} | 合并区：${(scan.merged_ranges[firstSheet] || []).join(", ") || "无"}</p><table>`;
+        const mergedText = (scan.merged_ranges[firstSheet] || []).map(escapeHtml).join(", ") || "无";
+        let html = `<p class="muted">工作表：${escapeHtml(firstSheet)} | 合并区：${mergedText}</p><table>`;
         grid.forEach((r) => {
           html += "<tr>";
           r.forEach((cell) => {
             const cls = cell.is_formula ? "cell-formula" : "";
-            html += `<td class="${cls}" title="${cell.coord}">${cell.value || ""}</td>`;
+            html += `<td class="${cls}" title="${escapeHtml(cell.coord)}">${escapeHtml(cell.value || "")}</td>`;
           });
           html += "</tr>";
         });
         html += "</table>";
         previewBox.innerHTML = html;
       } else {
-        previewBox.innerHTML = `<p>检测到占位符：${(scan.word_placeholders || []).join(", ") || "无"}</p><p>检测到表格数：${(scan.word_tables || []).length}</p>`;
+        const phText = (scan.word_placeholders || []).map(escapeHtml).join(", ") || "无";
+        previewBox.innerHTML = `<p>检测到占位符：${phText}</p><p>检测到表格数：${(scan.word_tables || []).length}</p>`;
       }
 
       const spec = scan.suggested_spec;
@@ -426,6 +438,18 @@
       delBtn.textContent = "删行";
       delBtn.onclick = () => {
         draft.items.splice(rIdx, 1);
+        // 同步重算手改锁行索引：删除当前行锁标记，并将大于当前行号的锁索引减 1
+        draft.manually_edited_item_cells = draft.manually_edited_item_cells
+          .map((cid) => {
+            const dotPos = cid.indexOf(".");
+            if (dotPos <= 0) return null;
+            const rowNum = parseInt(cid.slice(0, dotPos), 10);
+            const fKey = cid.slice(dotPos + 1);
+            if (rowNum === rIdx) return null;
+            if (rowNum > rIdx) return `${rowNum - 1}.${fKey}`;
+            return cid;
+          })
+          .filter(Boolean);
         renderDraftEditor();
       };
       delTd.appendChild(delBtn);
@@ -436,9 +460,13 @@
     itemsBox.appendChild(tbl);
   }
 
-  document.getElementById("entry-new-draft-btn").addEventListener("click", () => {
+  function resetEntryDraft() {
     const tpl = getSelectedEntryTemplate();
-    if (!tpl) return;
+    if (!tpl) {
+      appState.draft = null;
+      renderDraftEditor();
+      return;
+    }
     appState.draft = {
       template_id: tpl.template_id,
       version_id: tpl.current_version_id,
@@ -451,8 +479,14 @@
     appState.idempotencyKey = generateIdempotencyKey();
     document.getElementById("entry-download-link").classList.add("hidden");
     document.getElementById("entry-commit-status").textContent = "";
+    document.getElementById("entry-notices").classList.add("hidden");
+    document.getElementById("entry-questions").classList.add("hidden");
+    document.getElementById("entry-conflicts").classList.add("hidden");
     renderDraftEditor();
-  });
+  }
+
+  document.getElementById("entry-new-draft-btn").addEventListener("click", resetEntryDraft);
+  document.getElementById("entry-template-select").addEventListener("change", resetEntryDraft);
 
   document.getElementById("entry-add-row-btn").addEventListener("click", () => {
     const tpl = getSelectedEntryTemplate();
@@ -487,10 +521,18 @@
       appState.draft = res.draft;
       renderDraftEditor();
 
+      const nBox = document.getElementById("entry-notices");
+      if (res.notices && res.notices.length) {
+        nBox.classList.remove("hidden");
+        nBox.innerHTML = "<strong>提取提示：</strong><ul>" + res.notices.map((n) => `<li>${escapeHtml(n)}</li>`).join("") + "</ul>";
+      } else {
+        nBox.classList.add("hidden");
+      }
+
       const qBox = document.getElementById("entry-questions");
       if (res.follow_up_questions && res.follow_up_questions.length) {
         qBox.classList.remove("hidden");
-        qBox.innerHTML = "<strong>待补充确认：</strong><ul>" + res.follow_up_questions.map((q) => `<li>${q.question}</li>`).join("") + "</ul>";
+        qBox.innerHTML = "<strong>待补充确认：</strong><ul>" + res.follow_up_questions.map((q) => `<li>${escapeHtml(q.question)}</li>`).join("") + "</ul>";
       } else {
         qBox.classList.add("hidden");
       }
@@ -498,7 +540,7 @@
       const cBox = document.getElementById("entry-conflicts");
       if (res.conflicts && res.conflicts.length) {
         cBox.classList.remove("hidden");
-        cBox.innerHTML = "<strong>手改冲突提示：</strong><ul>" + res.conflicts.map((c) => `<li>${c.message}</li>`).join("") + "</ul>";
+        cBox.innerHTML = "<strong>手改冲突提示：</strong><ul>" + res.conflicts.map((c) => `<li>${escapeHtml(c.message)}</li>`).join("") + "</ul>";
       } else {
         cBox.classList.add("hidden");
       }
@@ -561,22 +603,23 @@
       appState.legacyPreview = { ...preview, template_id: tid, source_key: srcKey };
       const box = document.getElementById("legacy-preview-result");
       if (preview.is_exact_duplicate_batch) {
-        box.innerHTML = `<p class="alert-box">${preview.message}</p>`;
+        box.innerHTML = `<p class="alert-box">${escapeHtml(preview.message)}</p>`;
         document.getElementById("legacy-commit-btn").classList.add("hidden");
         return;
       }
-      let html = `<p>解析工作表：<strong>${preview.selected_sheet}</strong> | 新增 ${preview.new_count} 行 | 匹配跳过 ${preview.matched_count} 行 | 冲突 ${preview.conflict_count} 行 | 排除合计行 ${preview.summary_rows_skipped.length} 行</p>`;
+      let html = `<p>解析工作表：<strong>${escapeHtml(preview.selected_sheet)}</strong> | 新增 ${preview.new_count} 行 | 匹配跳过 ${preview.matched_count} 行 | 冲突 ${preview.conflict_count} 行 | 排除合计行 ${preview.summary_rows_skipped.length} 行</p>`;
       html += "<table><tr><th>行号</th><th>状态</th><th>业务键</th><th>说明</th><th>裁决（冲突行可选）</th></tr>";
       preview.rows.forEach((r) => {
-        let decHtml = r.diff_status === "new_row" ? `<input type="checkbox" class="legacy-new-chk" value="${r.preview_row_id}" checked /> 导入` : "-";
+        const pidEsc = escapeHtml(r.preview_row_id);
+        let decHtml = r.diff_status === "new_row" ? `<input type="checkbox" class="legacy-new-chk" value="${pidEsc}" checked /> 导入` : "-";
         if (r.diff_status === "conflict_row") {
-          decHtml = `<select class="legacy-conflict-sel" data-pid="${r.preview_row_id}" data-target="${r.conflict_target_record_id || ""}">
+          decHtml = `<select class="legacy-conflict-sel" data-pid="${pidEsc}" data-target="${escapeHtml(r.conflict_target_record_id || "")}">
             <option value="keep_existing">保留原值</option>
             <option value="overwrite">修订覆写(留审计)</option>
             <option value="insert_new">作为新行导入</option>
           </select>`;
         }
-        html += `<tr><td>${r.source_row_no}</td><td>${r.diff_status}</td><td>${r.business_key || ""}</td><td>${r.diff_note || ""}</td><td>${decHtml}</td></tr>`;
+        html += `<tr><td>${escapeHtml(r.source_row_no)}</td><td>${escapeHtml(r.diff_status)}</td><td>${escapeHtml(r.business_key || "")}</td><td>${escapeHtml(r.diff_note || "")}</td><td>${decHtml}</td></tr>`;
       });
       html += "</table>";
       box.innerHTML = html;
@@ -650,24 +693,30 @@
 
       const sumBox = document.getElementById("query-summary-box");
       sumBox.classList.remove("hidden");
-      const unitsTxt = (res.summary.unit_aggregates || []).map((u) => `${u.unit}: ${u.total_quantity}`).join("；") || "无";
+      const unitsTxt = (res.summary.unit_aggregates || []).map((u) => `${escapeHtml(u.unit)}: ${escapeHtml(u.total_quantity)}`).join("；") || (res.has_incompatible_versions ? "存在不兼容版本，见下方分列" : "无");
+      const subtotalDisplay = res.has_incompatible_versions ? "不兼容版本禁止强行合并" : (res.summary.matched_total_amount ?? "无/缺价");
       sumBox.innerHTML = `
-        <span>命中单据(去重): <strong>${res.summary.distinct_record_count}</strong></span>
-        <span>命中明细行: <strong>${res.summary.matched_item_count}</strong></span>
-        <span>筛选匹配小计: <strong>${res.summary.matched_total_amount ?? "无/缺价"}</strong></span>
+        <span>命中单据(去重): <strong>${escapeHtml(res.summary.distinct_record_count)}</strong></span>
+        <span>命中明细行: <strong>${escapeHtml(res.summary.matched_item_count)}</strong></span>
+        <span>筛选匹配小计: <strong>${escapeHtml(subtotalDisplay)}</strong></span>
         <span>分单位数量: <strong>${unitsTxt}</strong></span>
-        <span>缺价行数: <strong>${res.summary.missing_price_rows}</strong></span>
+        <span>缺价行数: <strong>${escapeHtml(res.summary.missing_price_rows)}</strong></span>
       `;
 
       const verWarn = document.getElementById("query-version-warning");
       if (res.has_incompatible_versions) {
         verWarn.classList.remove("hidden");
-        verWarn.textContent = "存在口径不兼容的历史模板版本，分列统计：" + JSON.stringify(res.version_breakdown);
+        const verItems = (res.version_breakdown || []).map((vb) => {
+          const vbUnits = (vb.unit_aggregates || []).map((u) => `${escapeHtml(u.unit)}: ${escapeHtml(u.total_quantity)}`).join("，") || "无数量";
+          return `<li>版本 v${escapeHtml(vb.version_no)}：单据 ${escapeHtml(vb.distinct_record_count)} 张，明细 ${escapeHtml(vb.matched_item_count)} 行，匹配小计 ${escapeHtml(vb.matched_total_amount ?? "无/缺价")} 元，分单位统计：${vbUnits}</li>`;
+        }).join("");
+        verWarn.innerHTML = `<strong>${escapeHtml(res.version_incompatibility_notice || "存在口径不兼容的历史模板版本")}</strong><ul>${verItems}</ul>`;
       } else {
         verWarn.classList.add("hidden");
       }
 
       const tblBox = document.getElementById("query-results-table");
+      document.getElementById("record-detail-modal").classList.add("hidden");
       if (!res.has_records) {
         tblBox.innerHTML = `<p class="muted">当前条件下查无已确认记录。</p>`;
         return;
@@ -675,14 +724,18 @@
       if (spec.view_mode === "records") {
         let html = "<table><tr><th>流水号</th><th>日期</th><th>核心对象</th><th>来源</th><th>整单金额</th><th>筛选小计</th><th>操作</th></tr>";
         res.matched_records.forEach((r) => {
-          html += `<tr><td>${r.seq_no}</td><td>${r.record_date || ""}</td><td>${r.primary_subject || ""}</td><td>${r.source_type}</td><td>${r.computed_total_amount ?? ""}</td><td>${r.matched_subtotal_amount ?? ""}</td><td><a href="/api/records/${r.record_id}/download" target="_blank">下载原格式</a></td></tr>`;
+          const ridEsc = escapeHtml(r.record_id);
+          html += `<tr><td>${escapeHtml(r.seq_no)}</td><td>${escapeHtml(r.record_date || "")}</td><td>${escapeHtml(r.primary_subject || "")}</td><td>${escapeHtml(r.source_type)}</td><td>${escapeHtml(r.computed_total_amount ?? "")}</td><td>${escapeHtml(r.matched_subtotal_amount ?? "")}</td><td><button type="button" class="btn btn-secondary btn-sm record-detail-btn" data-rid="${ridEsc}">查看详情/修订历史</button> <a href="/api/records/${encodeURIComponent(r.record_id)}/download" target="_blank">下载原格式</a></td></tr>`;
         });
         html += "</table>";
         tblBox.innerHTML = html;
+        tblBox.querySelectorAll(".record-detail-btn").forEach((btn) => {
+          btn.addEventListener("click", () => loadRecordDetail(btn.dataset.rid));
+        });
       } else {
         let html = "<table><tr><th>单据ID</th><th>日期</th><th>品名/科目</th><th>数量</th><th>单位</th><th>单价</th><th>金额</th></tr>";
         res.matched_items.forEach((it) => {
-          html += `<tr><td>${it.record_id}</td><td>${it.record_date || ""}</td><td>${it.material_or_item || ""}</td><td>${it.quantity ?? ""}</td><td>${it.unit || ""}</td><td>${it.unit_price ?? ""}</td><td>${it.amount ?? (it.missing_price ? "缺价" : "")}</td></tr>`;
+          html += `<tr><td>${escapeHtml(it.record_id)}</td><td>${escapeHtml(it.record_date || "")}</td><td>${escapeHtml(it.material_or_item || "")}</td><td>${escapeHtml(it.quantity ?? "")}</td><td>${escapeHtml(it.unit || "")}</td><td>${escapeHtml(it.unit_price ?? "")}</td><td>${escapeHtml(it.amount ?? (it.missing_price ? "缺价" : ""))}</td></tr>`;
         });
         html += "</table>";
         tblBox.innerHTML = html;
@@ -718,13 +771,45 @@
     }
   });
 
-  // 启动初始化
+  // 加载并展示单笔单据完整表头、明细与修订历史
+  async function loadRecordDetail(recordId) {
+    try {
+      const detail = await apiFetch(`/api/records/${encodeURIComponent(recordId)}`);
+      const modal = document.getElementById("record-detail-modal");
+      const hdrPairs = Object.entries(detail.header || {})
+        .map(([k, v]) => `<span><strong>${escapeHtml(k)}</strong>: ${escapeHtml(v)}</span>`)
+        .join(" | ");
+      const itemRows = (detail.items || [])
+        .map((it) => `<tr><td>${escapeHtml(it.row_index + 1)}</td><td>${escapeHtml(it.material_or_item || "")}</td><td>${escapeHtml(it.quantity ?? "")}</td><td>${escapeHtml(it.unit ?? "")}</td><td>${escapeHtml(it.unit_price ?? "")}</td><td>${escapeHtml(it.amount ?? (it.missing_price ? "缺价" : ""))}</td></tr>`)
+        .join("");
+      const revRows = (detail.revisions || [])
+        .map((rv) => `<li>[${escapeHtml(rv.created_at)}] ${escapeHtml(rv.action)} - 原因：${escapeHtml(rv.reason)}</li>`)
+        .join("") || "<li>无修订记录</li>";
+      modal.innerHTML = `
+        <h3>单据详情：${escapeHtml(detail.record_id)}（模板 ${escapeHtml(detail.template_name)} v${escapeHtml(detail.version_no)}）</h3>
+        <p>${hdrPairs || "无表头字段"}</p>
+        <table><tr><th>行序</th><th>品名/科目</th><th>数量</th><th>单位</th><th>单价</th><th>金额</th></tr>${itemRows}</table>
+        <h4>修订与审计历史</h4><ul>${revRows}</ul>
+      `;
+      modal.classList.remove("hidden");
+    } catch (err) {
+      alert(err.message);
+    }
+  }
+
+  // 启动初始化：读取 URL 参数 tab 与 template_id 自动定位入口和模板
   (async () => {
     try {
       await refreshStatus();
       await refreshTemplates();
       const params = new URLSearchParams(window.location.search);
       if (params.get("tab")) switchTab(params.get("tab"));
+      const urlTid = params.get("template_id");
+      if (urlTid && appState.templates.some((t) => t.template_id === urlTid)) {
+        document.getElementById("entry-template-select").value = urlTid;
+        document.getElementById("query-template-select").value = urlTid;
+        resetEntryDraft();
+      }
     } catch (err) {
       console.error("初始化失败:", err);
     }

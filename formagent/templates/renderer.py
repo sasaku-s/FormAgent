@@ -47,8 +47,20 @@ class CapacityExceededError(ValueError):
     """
 
     def __init__(self, actual_rows: int, max_rows: int) -> None:
+        """
+        初始化容量超限异常并记录实际行数与模板上限。
+
+        参数：
+            actual_rows: 当前草稿明细总行数。
+            max_rows: 单页模板允许的最大明细行数。
+
+        返回值：
+            None。
+        """
+        # 保存实际行数与容量上限，供上层构造提示信息
         self.actual_rows = actual_rows
         self.max_rows = max_rows
+        # 调用父类构造器生成中文错误提示
         super().__init__(
             f"当前明细共 {actual_rows} 行，已超出单页模板最大容量 {max_rows} 行；"
             "已保留完整草稿，请拆单提交或改用容量更大的/连续台账模板。"
@@ -214,6 +226,16 @@ def _replace_placeholders_in_paragraph(paragraph: Any, mapping: dict[str, str]) 
         return
 
     def _sub_fn(match: re.Match[str]) -> str:
+        """
+        正则替换回调：根据占位符键名从映射表中读取替换文本。
+
+        参数：
+            match: 正则匹配到的 {{key}} 对象。
+
+        返回值：
+            映射表中的对应文本，未命中则返回空字符串。
+        """
+        # 去除占位符两侧空白后查表
         key = match.group(1).strip()
         return mapping.get(key, "")
 
@@ -287,21 +309,21 @@ def _render_docx(
             sample_idx = max(0, len(tbl.rows) - 1)
 
         sample_tr = tbl.rows[sample_idx]._tr
-        # 先移除样例行之后的多余空模板行，再按实际 items 数量克隆样例行
-        existing_after = [r._tr for r in tbl.rows[sample_idx + 1 :]]
-        for tr_el in existing_after:
-            tbl._tbl.remove(tr_el)
-
-        target_rows: list[Any] = []
         if items:
-            # 第一条直接复用样例行，后续条深拷贝样例行 XML 保留边框与对齐样式
-            target_rows.append(tbl.rows[sample_idx])
+            # 第一条直接复用样例行，后续条通过 addnext 紧接在上一行后插入，保留表尾原有合计/签字行
+            target_rows: list[Any] = [tbl.rows[sample_idx]]
+            prev_tr = sample_tr
             for _ in range(1, len(items)):
+                # 深拷贝样例行 XML 保留边框、字号与对齐样式
                 cloned_tr = copy.deepcopy(sample_tr)
-                tbl._tbl.append(cloned_tr)
-                target_rows.append(tbl.rows[-1])
+                # 紧接在上一明细行之后插入，绝不误删表尾合计行
+                prev_tr.addnext(cloned_tr)
+                prev_tr = cloned_tr
+                # 通过行索引重新定位刚插入的 python-docx Row 对象
+                target_rows.append(tbl.rows[sample_idx + len(target_rows)])
 
             for r_obj, row_data in zip(target_rows, items):
+                # 逐列写入明细单元格
                 for col in spec.detail_table.columns:
                     try:
                         c_idx = int(col.column_ref)
@@ -312,6 +334,7 @@ def _render_docx(
                     cell = r_obj.cells[c_idx]
                     val = row_data.get(col.field_key)
                     txt = "" if val is None else str(val)
+                    # 保留首 Run 格式并清空其余 Run
                     if cell.paragraphs and cell.paragraphs[0].runs:
                         cell.paragraphs[0].runs[0].text = txt
                         for extra in cell.paragraphs[0].runs[1:]:
@@ -343,10 +366,12 @@ def render_preview_copy(
     返回值：
         生成的试填预览文件绝对路径。
     """
+    # 确保试填目录存在
     preview_dir.mkdir(parents=True, exist_ok=True)
+    # 构造带真实扩展名的目标路径与 .tmp.<ext> 临时路径（保证 openpyxl/docx 回读识别后缀）
     ext = f".{spec.file_type}"
     target = preview_dir / f"preview_{uuid.uuid4().hex[:10]}{ext}"
-    tmp_path = preview_dir / f"{target.name}.tmp"
+    tmp_path = preview_dir / f"{target.stem}.tmp{ext}"
 
     try:
         if spec.file_type == "xlsx":
@@ -384,10 +409,12 @@ def render_formal_record(
     返回值：
         正式生成文件绝对路径。
     """
+    # 确保正式导出目录存在
     generated_dir.mkdir(parents=True, exist_ok=True)
+    # 构造正式目标路径与带真实扩展名的临时路径（如 rec_xxx_filled.tmp.xlsx）
     ext = f".{spec.file_type}"
     final_path = generated_dir / f"{record_id}_filled{ext}"
-    tmp_path = generated_dir / f"{final_path.name}.tmp"
+    tmp_path = generated_dir / f"{final_path.stem}.tmp{ext}"
 
     try:
         if spec.file_type == "xlsx":
