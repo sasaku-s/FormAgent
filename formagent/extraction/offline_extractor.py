@@ -187,7 +187,6 @@ def _extract_header_candidates(
                 break
 
     parsed_date, date_hint, date_qs = _parse_date_expressions(user_text, tz_name, existing_missing_year)
-    # 调用 questions.extend
     questions.extend(date_qs)
 
     for hf in spec.header_fields:

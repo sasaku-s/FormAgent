@@ -43,7 +43,6 @@ def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(65536), b""):
-            # 调用 h.update
             h.update(chunk)
     return h.hexdigest()
 
@@ -77,7 +76,6 @@ def run_backup(data_dir: Path, out_archive: Path) -> Path:
         src_conn = sqlite3.connect(f"{db_src.as_uri()}?mode=ro", uri=True, timeout=30.0)
         dst_conn = sqlite3.connect(str(db_dst))
         try:
-            # 调用 src_conn.backup
             src_conn.backup(dst_conn)
         finally:
             dst_conn.close()
@@ -87,7 +85,6 @@ def run_backup(data_dir: Path, out_archive: Path) -> Path:
         for sub_name in ("templates", "imports", "exports"):
             src_sub = data_dir / sub_name
             if src_sub.exists():
-                # 调用 shutil.copytree
                 shutil.copytree(src_sub, stage_dir / sub_name, dirs_exist_ok=True)
 
         # 3. 生成全量文件 SHA-256 校验清单
@@ -136,7 +133,6 @@ def run_restore(archive_path: Path, target_data_dir: Path) -> dict[str, object]:
             member_path = Path(member.name)
             if member_path.is_absolute() or ".." in member_path.parts:
                 raise ValueError(f"检测到非法归档成员路径：{member.name}")
-        # 调用 tar.extractall
         tar.extractall(path=target_data_dir)
 
     manifest_path = target_data_dir / "manifest.json"

@@ -744,7 +744,6 @@ class FormRepository:
                 """,
                 (generated_file_path, now, record_id),
             )
-            # 调用 self._log_audit
             self._log_audit(
                 conn,
                 "record_committed",
@@ -775,7 +774,6 @@ class FormRepository:
                 """,
                 (error_message[:1000], now, record_id),
             )
-            # 调用 self._log_audit
             self._log_audit(
                 conn,
                 "record_render_failed",
@@ -810,7 +808,6 @@ class FormRepository:
             tmp_candidates = list(generated_dir.glob("*.tmp.*")) + list(generated_dir.glob("*.tmp"))
             for tmp_file in set(tmp_candidates):
                 try:
-                    # 调用 tmp_file.unlink
                     tmp_file.unlink(missing_ok=True)
                     cleaned_tmp += 1
                 except OSError:
@@ -881,7 +878,6 @@ class FormRepository:
                     marked_failed += 1
 
             if cleaned_tmp or recovered_committed or marked_failed:
-                # 调用 self._log_audit
                 self._log_audit(
                     conn,
                     "startup_recovery",
@@ -894,7 +890,6 @@ class FormRepository:
                 )
 
         if recovered_committed > 0:
-            # 调用 self.db.bump_cache_epoch
             self.db.bump_cache_epoch()
 
         return {

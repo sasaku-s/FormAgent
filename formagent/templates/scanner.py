@@ -82,9 +82,7 @@ def compute_sha256_and_md5(file_path: Path) -> tuple[str, str]:
     with file_path.open("rb") as f:
         # 分块读取避免大文件一次性撑爆内存
         for chunk in iter(lambda: f.read(65536), b""):
-            # 调用 h_sha256.update
             h_sha256.update(chunk)
-            # 调用 h_md5.update
             h_md5.update(chunk)
     return h_sha256.hexdigest(), h_md5.hexdigest()
 
@@ -104,7 +102,6 @@ def archive_readonly_file(src_path: Path, dest_dir: Path, orig_filename: str) ->
     dest_dir.mkdir(parents=True, exist_ok=True)
     safe_name = sanitize_filename(orig_filename)
     target = dest_dir / f"{uuid.uuid4().hex[:10]}_{safe_name}"
-    # 调用 shutil.copy2
     shutil.copy2(src_path, target)
     sha256_hex, md5_hex = compute_sha256_and_md5(target)
     try:
@@ -331,7 +328,6 @@ def _scan_docx(file_path: Path, orig_sha256: str) -> TemplateScanResult:
         for match in _PLACEHOLDER_RE.findall(p.text or ""):
             key = match.strip()
             if key and key not in seen_ph:
-                # 调用 seen_ph.add
                 seen_ph.add(key)
                 placeholders.append(key)
 
@@ -345,7 +341,6 @@ def _scan_docx(file_path: Path, orig_sha256: str) -> TemplateScanResult:
                 for match in _PLACEHOLDER_RE.findall(cell_txt):
                     key = match.strip()
                     if key and key not in seen_ph:
-                        # 调用 seen_ph.add
                         seen_ph.add(key)
                         placeholders.append(key)
             if r_idx < 10:
@@ -378,7 +373,6 @@ def _scan_docx(file_path: Path, orig_sha256: str) -> TemplateScanResult:
                 cand_key = f"{cand_key}_dup"
         else:
             cand_key = raw_key
-        # 调用 used_header_keys.add
         used_header_keys.add(cand_key)
         suggested_headers.append(
             HeaderFieldSpec(

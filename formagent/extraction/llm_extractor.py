@@ -145,7 +145,6 @@ def extract_with_llm(
             },
             json=req_body,
         )
-        # 调用 resp.raise_for_status
         resp.raise_for_status()
         data = resp.json()
         raw_content = data["choices"][0]["message"]["content"]

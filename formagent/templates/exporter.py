@@ -152,7 +152,6 @@ def export_continuous_ledger_xlsx(
         + [col.label for col in detail_cols]
     )
     ws.append(all_titles)
-    # 调用 _style_header_row
     _style_header_row(ws, len(all_titles))
 
     # 游标从第 2 行开始逐条写入已确认记录
@@ -185,20 +184,17 @@ def export_continuous_ledger_xlsx(
                 (it.get("source_row_no") or rec.get("source_row_no"), "integer"),
             ]
             for val, ftype in trace_vals:
-                # 调用 _set_cell_preserve_text
                 _set_cell_preserve_text(ws.cell(row=row_cursor, column=col_pos), val, ftype)
                 col_pos += 1
 
             # 写入模板全部自定义表头字段
             for hf in header_fields:
-                # 调用 _set_cell_preserve_text
                 _set_cell_preserve_text(ws.cell(row=row_cursor, column=col_pos), hdr.get(hf.field_key), hf.field_type)
                 col_pos += 1
 
             # 写入模板全部明细业务列（金额优先取后端核验计算值）
             for col in detail_cols:
                 cell_val = it.get("amount") if (col.semantic_role == "amount" and it.get("amount") is not None) else row_data.get(col.field_key)
-                # 调用 _set_cell_preserve_text
                 _set_cell_preserve_text(ws.cell(row=row_cursor, column=col_pos), cell_val, col.field_type)
                 col_pos += 1
 
@@ -224,24 +220,19 @@ def export_continuous_ledger_xlsx(
                 col_letter = get_column_letter(base_offset + idx + 1)
                 ws.cell(row=summary_row, column=base_offset + idx + 1, value=f"=SUM({col_letter}2:{col_letter}{last_data_row})")
         unit_summary_text = "；".join(f"{u}: {v:g}" for u, v in unit_totals.items()) or "无数量字段"
-        # 调用 ws.cell
         ws.cell(
             row=summary_row + 1,
             column=1,
             value=f"分单位数量汇总（绝不跨单位相加）：{unit_summary_text} ｜ 缺单价/金额行数：{missing_price_rows}",
         )
 
-    # 调用 _auto_fit_columns
     _auto_fit_columns(ws)
     try:
-        # 调用 wb.save
         wb.save(tmp_path)
-        # 调用 os.replace
         os.replace(tmp_path, target)
         return target.resolve()
     finally:
         wb.close()
-        # 调用 tmp_path.unlink
         tmp_path.unlink(missing_ok=True)
 
 
@@ -287,7 +278,6 @@ def export_filtered_report_xlsx(
         + [hf.label for hf in header_fields]
     )
     ws_rec.append(rec_titles)
-    # 调用 _style_header_row
     _style_header_row(ws_rec, len(rec_titles))
 
     matched_records = query_result.get("matched_records") or []
@@ -303,12 +293,9 @@ def export_filtered_report_xlsx(
             (rec.get("missing_price_count"), "integer"),
         ]
         for c_i, (val, ftype) in enumerate(base_vals, start=1):
-            # 调用 _set_cell_preserve_text
             _set_cell_preserve_text(ws_rec.cell(row=r_idx, column=c_i), val, ftype)
         for h_i, hf in enumerate(header_fields, start=len(base_vals) + 1):
-            # 调用 _set_cell_preserve_text
             _set_cell_preserve_text(ws_rec.cell(row=r_idx, column=h_i), hdr.get(hf.field_key), hf.field_type)
-    # 调用 _auto_fit_columns
     _auto_fit_columns(ws_rec)
 
     # ---------- Sheet 2：匹配明细（仅含命中条件的行） ----------
@@ -320,7 +307,6 @@ def export_filtered_report_xlsx(
         + ["金额(元)", "缺价标记"]
     )
     ws_det.append(det_titles)
-    # 调用 _style_header_row
     _style_header_row(ws_det, len(det_titles))
 
     matched_items = query_result.get("matched_items") or []
@@ -334,15 +320,12 @@ def export_filtered_report_xlsx(
             (it.get("source_row_no"), "integer"),
         ]
         for c_i, (val, ftype) in enumerate(prefix, start=1):
-            # 调用 _set_cell_preserve_text
             _set_cell_preserve_text(ws_det.cell(row=cur_row, column=c_i), val, ftype)
         for d_i, col in enumerate(detail_cols, start=len(prefix) + 1):
             val = it.get("amount") if (col.semantic_role == "amount" and it.get("amount") is not None) else row_data.get(col.field_key)
-            # 调用 _set_cell_preserve_text
             _set_cell_preserve_text(ws_det.cell(row=cur_row, column=d_i), val, col.field_type)
         amt_col_idx = len(prefix) + len(detail_cols) + 1
         _set_cell_preserve_text(ws_det.cell(row=cur_row, column=amt_col_idx), it.get("amount"), "number")
-        # 调用 _set_cell_preserve_text
         _set_cell_preserve_text(
             ws_det.cell(row=cur_row, column=amt_col_idx + 1),
             "缺单价/金额未计入" if it.get("missing_price") else "",
@@ -368,7 +351,6 @@ def export_filtered_report_xlsx(
             ) or "无数量统计"
             vb_amt = vb.get("matched_total_amount")
             vb_amt_txt = f"{vb_amt:g} 元" if vb_amt is not None else "无/缺价"
-            # 调用 ws_det.cell
             ws_det.cell(
                 row=foot_row + offset,
                 column=1,
@@ -389,16 +371,12 @@ def export_filtered_report_xlsx(
             value=f"【{template_name}】命中单据数(去重): {summary.get('distinct_record_count', 0)} ｜ 命中明细行: {summary.get('matched_item_count', 0)} ｜ 匹配小计(元): {matched_amt_txt} ｜ 缺价未计入行数: {summary.get('missing_price_rows', 0)}",
         ).font = Font(bold=True)
         ws_det.cell(row=foot_row + 1, column=1, value=f"分单位数量统计（不同单位绝不相加）：{unit_txt}")
-    # 调用 _auto_fit_columns
     _auto_fit_columns(ws_det)
 
     try:
-        # 调用 wb.save
         wb.save(tmp_path)
-        # 调用 os.replace
         os.replace(tmp_path, target)
         return target.resolve()
     finally:
         wb.close()
-        # 调用 tmp_path.unlink
         tmp_path.unlink(missing_ok=True)

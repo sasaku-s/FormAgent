@@ -137,7 +137,6 @@ class QueryEngine:
         if spec_req.source_types:
             placeholders = ",".join("?" for _ in spec_req.source_types)
             where_clauses.append(f"r.source_type IN ({placeholders})")
-            # 调用 params.extend
             params.extend(spec_req.source_types)
         if spec_req.keyword and spec_req.keyword.strip():
             kw = f"%{spec_req.keyword.strip()}%"
@@ -145,7 +144,6 @@ class QueryEngine:
                 "(COALESCE(r.primary_subject, '') LIKE ? OR COALESCE(r.header_json, '') LIKE ? "
                 "OR COALESCE(li.material_or_item, '') LIKE ? OR COALESCE(li.row_json, '') LIKE ?)"
             )
-            # 调用 params.extend
             params.extend([kw, kw, kw, kw])
 
         # 2. 按字段白名单编译受限 field_filters（存在子查询关联 record_field_values）
@@ -163,7 +161,6 @@ class QueryEngine:
                 where_clauses.append(
                     f"EXISTS (SELECT 1 FROM record_field_values fv WHERE {scope_cond} AND fv.field_key = ? AND {val_col} = ?)"
                 )
-                # 调用 params.extend
                 params.extend([flt.field_key, coerced])
             elif flt.op == "contains":
                 # contains 始终对文本索引做模糊匹配
@@ -177,14 +174,12 @@ class QueryEngine:
                 where_clauses.append(
                     f"EXISTS (SELECT 1 FROM record_field_values fv WHERE {scope_cond} AND fv.field_key = ? AND {val_col} >= ?)"
                 )
-                # 调用 params.extend
                 params.extend([flt.field_key, coerced])
             elif flt.op == "lte":
                 coerced = self._coerce_filter_value(flt.value, ftype, flt.field_key)
                 where_clauses.append(
                     f"EXISTS (SELECT 1 FROM record_field_values fv WHERE {scope_cond} AND fv.field_key = ? AND {val_col} <= ?)"
                 )
-                # 调用 params.extend
                 params.extend([flt.field_key, coerced])
             elif flt.op == "in":
                 raw_vals = flt.value if isinstance(flt.value, list) else [flt.value]
@@ -197,7 +192,6 @@ class QueryEngine:
                     f"EXISTS (SELECT 1 FROM record_field_values fv WHERE {scope_cond} AND fv.field_key = ? AND {val_col} IN ({ph}))"
                 )
                 params.append(flt.field_key)
-                # 调用 params.extend
                 params.extend(coerced_vals)
 
         where_sql = " AND ".join(where_clauses)

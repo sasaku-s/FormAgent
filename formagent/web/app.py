@@ -103,7 +103,6 @@ def _ensure_under_dir(target: Path, allowed_root: Path) -> Path:
     resolved_target = target.resolve()
     resolved_root = allowed_root.resolve()
     try:
-        # 调用 resolved_target.relative_to
         resolved_target.relative_to(resolved_root)
     except ValueError as exc:
         raise HTTPException(status_code=403, detail="禁止访问数据目录之外的文件路径。") from exc
@@ -131,10 +130,8 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
     async def lifespan(_app: FastAPI):
         """应用启动与关闭生命周期钩子：初始化库表、执行恢复并清理连接池。"""
         settings: Settings = init_settings
-        # 调用 settings.ensure_directories
         settings.ensure_directories()
         db = DatabaseManager(settings.db_path)
-        # 调用 db.initialize
         db.initialize()
         repo = FormRepository(db)
         recovery_summary = repo.recover_incomplete_records(settings.generated_dir, verify_generated_file)
@@ -144,7 +141,6 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         integration = IntegrationService(settings, repo, query_engine, http_pool)
         context_provider = NoopContextProvider()
 
-        # 调用 state.update
         state.update(
             {
                 "settings": settings,
@@ -224,7 +220,6 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         s: Settings = state["settings"]
         orig_name = file.filename or "template.xlsx"
         with tempfile.NamedTemporaryFile(delete=False, suffix=Path(orig_name).suffix) as tmp:
-            # 调用 shutil.copyfileobj
             shutil.copyfileobj(file.file, tmp)
             tmp_path = Path(tmp.name)
         try:
@@ -233,7 +228,6 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
-            # 调用 tmp_path.unlink
             tmp_path.unlink(missing_ok=True)
 
     @app.post("/api/templates/preview-render")
@@ -265,7 +259,6 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         """保存模板不可变新版本。"""
         s: Settings = state["settings"]
         repo: FormRepository = state["repo"]
-        # 调用 _ensure_under_dir
         _ensure_under_dir(Path(req.archived_path), s.templates_dir)
         try:
             res = repo.save_template_version(
@@ -499,7 +492,6 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         importer: LegacyImporter = state["importer"]
         orig_name = file.filename or "legacy.xlsx"
         with tempfile.NamedTemporaryFile(delete=False, suffix=Path(orig_name).suffix) as tmp:
-            # 调用 shutil.copyfileobj
             shutil.copyfileobj(file.file, tmp)
             tmp_path = Path(tmp.name)
         try:
@@ -507,7 +499,6 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
-            # 调用 tmp_path.unlink
             tmp_path.unlink(missing_ok=True)
 
     @app.post("/api/legacy/commit")
@@ -515,7 +506,6 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         """确认旧 Excel 新增行与冲突裁决并入库。"""
         s: Settings = state["settings"]
         importer: LegacyImporter = state["importer"]
-        # 调用 _ensure_under_dir
         _ensure_under_dir(Path(req.archive_path), s.imports_dir)
         try:
             return importer.commit_legacy_import(req)

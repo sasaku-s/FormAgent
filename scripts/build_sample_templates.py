@@ -87,7 +87,6 @@ def build_material_entry_xlsx(out_dir: Path) -> Path:
     ws.cell(row=15, column=7, value="=SUM(G7:G14)").font = Font(bold=True)
 
     target = out_dir / "material_entry_v1.xlsx"
-    # 调用 wb.save
     wb.save(target)
     wb.close()
     return target
@@ -119,7 +118,6 @@ def build_material_entry_docx(out_dir: Path) -> Path:
         tbl.rows[1].cells[idx].text = ""
 
     target = out_dir / "material_entry_v1.docx"
-    # 调用 doc.save
     doc.save(str(target))
     return target
 
@@ -154,14 +152,12 @@ def build_expense_reimbursement_xlsx(out_dir: Path) -> Path:
 
     for offset in range(6):
         r = 7 + offset
-        # 调用 ws.cell
         ws.cell(row=r, column=1, value=offset + 1)
 
     ws.cell(row=13, column=1, value="合计").font = Font(bold=True)
     ws.cell(row=13, column=5, value="=SUM(E7:E12)").font = Font(bold=True)
 
     target = out_dir / "expense_reimbursement_v1.xlsx"
-    # 调用 wb.save
     wb.save(target)
     wb.close()
     return target
@@ -210,7 +206,6 @@ def build_legacy_ledger_100_xlsx(out_dir: Path) -> Path:
     ws_inv.append(["00902", "C30混凝土", 80.0, "方"])
 
     target = out_dir / "legacy_material_ledger_100.xlsx"
-    # 调用 wb.save
     wb.save(target)
     wb.close()
     return target

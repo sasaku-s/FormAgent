@@ -186,7 +186,6 @@ def _render_xlsx(
             if target_sname not in wb.sheetnames:
                 continue
             ws = wb[target_sname]
-            # 调用 _safe_write_excel_cell
             _safe_write_excel_cell(ws, hf.target_ref, header.get(hf.field_key), hf.field_type)
 
         # 2. 回填明细表行
@@ -202,7 +201,6 @@ def _render_xlsx(
                         if col.is_formula_col:
                             continue
                         coord = f"{col.column_ref}{cur_row}"
-                        # 调用 _safe_write_excel_cell
                         _safe_write_excel_cell(ws_d, coord, row_data.get(col.field_key), col.field_type)
 
         # 保存到临时路径
@@ -289,7 +287,6 @@ def _render_docx(
 
     # 1. 替换正文段落中的占位符
     for p in doc.paragraphs:
-        # 调用 _replace_placeholders_in_paragraph
         _replace_placeholders_in_paragraph(p, ph_map)
 
     # 2. 替换所有表格单元格段落中的占位符
@@ -297,7 +294,6 @@ def _render_docx(
         for row in tbl.rows:
             for cell in row.cells:
                 for p in cell.paragraphs:
-                    # 调用 _replace_placeholders_in_paragraph
                     _replace_placeholders_in_paragraph(p, ph_map)
 
     # 3. 扩展并回填明细表格行（按样例行深拷贝 XML 样式）
@@ -346,7 +342,6 @@ def _render_docx(
                     else:
                         cell.text = txt
 
-    # 调用 doc.save
     doc.save(str(tmp_output_path))
 
 
@@ -380,14 +375,11 @@ def render_preview_copy(
 
     try:
         if spec.file_type == "xlsx":
-            # 调用 _render_xlsx
             _render_xlsx(orig_template_path, tmp_path, spec, header, items)
         else:
-            # 调用 _render_docx
             _render_docx(orig_template_path, tmp_path, spec, header, items)
         if not verify_generated_file(tmp_path):
             raise RuntimeError("试填副本回读校验失败，请检查模板结构或绑定位置。")
-        # 调用 os.replace
         os.replace(tmp_path, target)
         return target.resolve()
     finally:
@@ -426,10 +418,8 @@ def render_formal_record(
 
     try:
         if spec.file_type == "xlsx":
-            # 调用 _render_xlsx
             _render_xlsx(orig_template_path, tmp_path, spec, header, items)
         else:
-            # 调用 _render_docx
             _render_docx(orig_template_path, tmp_path, spec, header, items)
 
         if not verify_generated_file(tmp_path):
@@ -439,6 +429,5 @@ def render_formal_record(
         os.replace(tmp_path, final_path)
         return final_path.resolve()
     except Exception:
-        # 调用 tmp_path.unlink
         tmp_path.unlink(missing_ok=True)
         raise

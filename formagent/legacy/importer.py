@@ -390,7 +390,6 @@ class LegacyImporter:
         # 重新从只读封存原件按选定工作表解析，并显式校验路径位于 imports_dir 内防穿越
         archived_path = Path(req.archive_path).resolve()
         try:
-            # 调用 archived_path.relative_to
             archived_path.relative_to(self.imports_dir)
         except ValueError as exc:
             raise ValueError("非法的原件归档路径，禁止越权访问。") from exc
@@ -687,7 +686,6 @@ class LegacyImporter:
                     batch_id,
                 ),
             )
-            # 调用 self.repo._log_audit
             self.repo._log_audit(
                 conn,
                 "legacy_import_committed",
@@ -701,7 +699,6 @@ class LegacyImporter:
                 },
             )
 
-        # 调用 self.repo.db.bump_cache_epoch
         self.repo.db.bump_cache_epoch()
         return {
             "batch_id": batch_id,
