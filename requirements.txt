@@ -1,0 +1,10 @@
+# FormAgent 纯 Python 跨平台核心依赖（不依赖桌面 Office 或重型 RAG 框架）
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.7.0
+openpyxl>=3.1.2
+python-docx>=1.1.2
+python-multipart>=0.0.9
+httpx>=0.27.0
+sqlglot>=25.0.0
+python-dotenv>=1.0.1

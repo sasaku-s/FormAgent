@@ -1,0 +1,21 @@
+[Unit]
+Description=FormAgent 统一网页与共享台账服务
+After=network.target
+
+[Service]
+Type=simple
+User=formagent
+Group=formagent
+WorkingDirectory=/opt/FormAgent
+Environment=FORMAGENT_VENV=/opt/venvs/formagent
+Environment=FORMAGENT_DATA_DIR=/var/lib/formagent
+Environment=FORMAGENT_TIMEZONE=Asia/Shanghai
+Environment=FORMAGENT_HOST=127.0.0.1
+Environment=FORMAGENT_PORT=8000
+Environment=FORMAGENT_LLM_ENABLED=false
+ExecStart=/opt/FormAgent/deploy/linux/start.sh
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FormAgent · 统一网页与共享台账</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- 顶部状态与运行模式栏 -->
+  <header class="topbar">
+    <div class="brand">
+      <h1>FormAgent</h1>
+      <span class="subtitle">统一模板填表 · 旧表续记 · 共享台账</span>
+    </div>
+    <div class="status-group">
+      <span id="mode-badge" class="badge badge-offline">离线规则演示模式 · 零外部发送</span>
+      <span id="data-dir-summary" class="meta-text">数据目录加载中...</span>
+      <button id="toggle-llm-drawer-btn" class="btn btn-secondary btn-sm" type="button">模型设置</button>
+    </div>
+  </header>
+
+  <!-- 可选外部兼容模型配置抽屉（默认关闭，密钥仅内存生效不落盘） -->
+  <section id="llm-drawer" class="drawer hidden">
+    <div class="drawer-inner">
+      <h3>可选 OpenAI 兼容模型配置（仅内存生效，关闭时零外发）</h3>
+      <div class="form-row">
+        <label><input type="checkbox" id="llm-enabled-chk" /> 显式启用兼容模型提取（仅发送字段定义与本次输入，绝不发送台账明细）</label>
+      </div>
+      <div class="grid-3">
+        <label>Base URL<input type="text" id="llm-base-url" placeholder="https://api.openai.com/v1" /></label>
+        <label>Model<input type="text" id="llm-model" placeholder="gpt-4o-mini" /></label>
+        <label>API Key（不回显不落盘）<input type="password" id="llm-api-key" placeholder="sk-..." /></label>
+      </div>
+      <div class="actions">
+        <button id="save-llm-cfg-btn" class="btn btn-primary btn-sm" type="button">应用内存配置</button>
+        <button id="close-llm-drawer-btn" class="btn btn-secondary btn-sm" type="button">收起</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 三入口主导航栏 -->
+  <nav class="tabs">
+    <button class="tab-btn active" data-tab="templates" type="button">1. 模板中心</button>
+    <button class="tab-btn" data-tab="entry" type="button">2. 智能填表</button>
+    <button class="tab-btn" data-tab="ledger" type="button">3. 台账查询与续记</button>
+  </nav>
+
+  <main class="container">
+    <!-- ==================== Tab 1：模板中心 ==================== -->
+    <section id="tab-templates" class="tab-panel active">
+      <div class="panel-grid">
+        <div class="card">
+          <h2>步骤 1：上传模板并查看只读结构</h2>
+          <div class="form-row inline-form">
+            <input type="file" id="tpl-file-input" accept=".xlsx,.docx" />
+            <button id="tpl-scan-btn" class="btn btn-primary" type="button">上传并扫描结构</button>
+          </div>
+          <div id="tpl-warnings" class="alert-box hidden"></div>
+          <div id="tpl-preview-box" class="preview-scroll">
+            <p class="muted">请上传 .xlsx 或 .docx 模板，系统将自动只读封存原件并预览网格/占位符。</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>步骤 2：中文绑定字段（免写 JSON）</h2>
+          <div class="grid-2">
+            <label>模板名称<input type="text" id="tpl-name-input" placeholder="例如：施工材料进场单" /></label>
+            <label>台账模式
+              <select id="tpl-ledger-mode">
+                <option value="voucher">单页凭证（超行拦截保草稿）</option>
+                <option value="continuous">连续台账（不限行数）</option>
+              </select>
+            </label>
+          </div>
+          <div class="grid-2">
+            <label>台账别称（逗号分隔）<input type="text" id="tpl-aliases-input" placeholder="材料单,进料台账" /></label>
+            <label>明细起始行 / 最大行数
+              <div class="inline-form">
+                <input type="number" id="tpl-start-row" value="7" min="1" />
+                <input type="number" id="tpl-max-rows" value="8" min="1" placeholder="留空不限" />
+              </div>
+            </label>
+          </div>
+
+          <h3>表头字段映射</h3>
+          <div id="tpl-header-bindings"></div>
+          <button id="add-header-binding-btn" class="btn btn-secondary btn-sm" type="button">+ 新增表头字段</button>
+
+          <h3>明细列映射</h3>
+          <div id="tpl-detail-bindings"></div>
+          <button id="add-detail-binding-btn" class="btn btn-secondary btn-sm" type="button">+ 新增明细列</button>
+
+          <hr />
+          <h2>步骤 3：试填样例与保存不可变新版本</h2>
+          <div class="actions">
+            <button id="tpl-preview-render-btn" class="btn btn-secondary" type="button">试填样例并生成副本</button>
+            <a id="tpl-preview-download-link" class="btn btn-link hidden" target="_blank" rel="noopener">下载试填副本</a>
+            <button id="tpl-save-version-btn" class="btn btn-primary" type="button">保存为新版本</button>
+          </div>
+          <div id="tpl-save-status" class="status-msg"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== Tab 2：智能填表 ==================== -->
+    <section id="tab-entry" class="tab-panel">
+      <div class="panel-grid">
+        <div class="card">
+          <h2>自然语言录入与多轮补全</h2>
+          <label>选择台账模板
+            <select id="entry-template-select"></select>
+          </label>
+          <label>描述业务情况（支持相对日期、多条明细、跨轮补充）
+            <textarea id="entry-user-text" rows="5" placeholder="例如：12月16日阳光花园二期进了两批料，华东建材供货。螺纹钢12.5吨，每吨3850元，C30混凝土40方，每方420元。"></textarea>
+          </label>
+          <div class="actions">
+            <button id="entry-extract-btn" class="btn btn-primary" type="button">智能提取 / 补充草稿</button>
+            <button id="entry-new-draft-btn" class="btn btn-secondary" type="button">新建空白草稿</button>
+          </div>
+
+          <div id="entry-notices" class="alert-box hidden"></div>
+          <div id="entry-questions" class="question-box hidden"></div>
+          <div id="entry-conflicts" class="conflict-box hidden"></div>
+        </div>
+
+        <div class="card">
+          <h2>待确认草稿（手改优先锁保护）</h2>
+          <div id="entry-header-editor"></div>
+          <h3>明细表（可直接编辑与增删行）</h3>
+          <div id="entry-items-editor" class="table-wrap"></div>
+          <button id="entry-add-row-btn" class="btn btn-secondary btn-sm" type="button">+ 增加一行明细</button>
+
+          <div class="summary-bar">
+            <span>参考总金额：<strong id="entry-total-amount">暂无（缺单价/未配置）</strong></span>
+            <span>缺价行数：<strong id="entry-missing-price-count">0</strong></span>
+          </div>
+
+          <div class="actions">
+            <button id="entry-commit-btn" class="btn btn-primary" type="button">确认生成并入库</button>
+            <a id="entry-download-link" class="btn btn-link hidden" target="_blank" rel="noopener">下载原格式文件</a>
+          </div>
+          <div id="entry-commit-status" class="status-msg"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== Tab 3：台账查询与续记 ==================== -->
+    <section id="tab-ledger" class="tab-panel">
+      <!-- 上半区：旧 Excel 续记向导 -->
+      <div class="card">
+        <h2>旧 Excel 导入续记与冲突裁决</h2>
+        <div class="grid-4">
+          <label>目标台账模板
+            <select id="legacy-template-select"></select>
+          </label>
+          <label>来源标识（source_key）
+            <input type="text" id="legacy-source-key" value="legacy_excel" />
+          </label>
+          <label>工作表名（可选）
+            <input type="text" id="legacy-sheet-name" placeholder="默认首个工作表" />
+          </label>
+          <label>选择 .xlsx 原件
+            <input type="file" id="legacy-file-input" accept=".xlsx" />
+          </label>
+        </div>
+        <div class="actions">
+          <button id="legacy-preview-btn" class="btn btn-primary btn-sm" type="button">封存原件并预览比对</button>
+          <button id="legacy-commit-btn" class="btn btn-secondary btn-sm hidden" type="button">确认导入选中行与裁决</button>
+        </div>
+        <div id="legacy-preview-result" class="table-wrap"></div>
+      </div>
+
+      <!-- 下半区：组合筛选、双视图与三种下载 -->
+      <div class="card">
+        <h2>共享台账查询与导出（网页与导出共用同一结果集）</h2>
+        <div class="grid-4">
+          <label>台账模板
+            <select id="query-template-select"></select>
+          </label>
+          <label>开始日期
+            <input type="date" id="query-date-from" />
+          </label>
+          <label>结束日期
+            <input type="date" id="query-date-to" />
+          </label>
+          <label>关键词（项目/材料/供应商等）
+            <input type="text" id="query-keyword" placeholder="例如：螺纹钢" />
+          </label>
+        </div>
+        <div class="grid-4">
+          <label>数据来源
+            <select id="query-source-type">
+              <option value="">全部来源</option>
+              <option value="legacy_import">历史导入</option>
+              <option value="agent_entry">系统新增</option>
+              <option value="manual_revision">人工修订</option>
+            </select>
+          </label>
+          <label>自定义字段键（可选）
+            <input type="text" id="query-custom-key" placeholder="如 expense_type" />
+          </label>
+          <label>自定义字段值（包含匹配）
+            <input type="text" id="query-custom-val" placeholder="如 差旅费" />
+          </label>
+          <label>视图模式
+            <select id="query-view-mode">
+              <option value="records">单据汇总视图（去重）</option>
+              <option value="line_items">匹配明细视图</option>
+            </select>
+          </label>
+        </div>
+        <div class="actions">
+          <button id="query-run-btn" class="btn btn-primary" type="button">执行查询</button>
+          <button id="export-continuous-btn" class="btn btn-secondary" type="button">下载标准连续台账全量副本 (.xlsx)</button>
+          <button id="export-filtered-btn" class="btn btn-secondary" type="button">下载筛选双 Sheet 报表 (.xlsx)</button>
+        </div>
+
+        <div id="query-summary-box" class="summary-bar hidden"></div>
+        <div id="query-version-warning" class="alert-box hidden"></div>
+        <div id="query-results-table" class="table-wrap"></div>
+        <div id="record-detail-modal" class="detail-panel hidden"></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
