@@ -500,12 +500,18 @@ class ChatService:
         total, miss_cnt = compute_draft_totals(draft, spec)
         units = _compute_unit_summary(draft, spec)
 
-        # 检查是否仍有未填必填表头
+        # 检查是否仍有未填必填表头或必填明细列
         remaining_qs = []
         for hf in spec.header_fields:
             val = draft.header.get(hf.field_key)
             if hf.required and (val is None or str(val).strip() == "" or str(val).startswith("MISSING_YEAR:")):
                 remaining_qs.append({"field_key": hf.field_key, "question": f"请补充必填表头「{hf.label}」。", "reason": "missing_required"})
+        req_detail_cols = [c for c in spec.detail_table.columns if c.required and not c.is_formula_col]
+        for idx, row in enumerate(draft.items):
+            for rc in req_detail_cols:
+                rv = row.get(rc.field_key)
+                if rv is None or str(rv).strip() == "":
+                    remaining_qs.append({"field_key": f"{idx}.{rc.field_key}", "question": f"请补充第 {idx + 1} 行必填列「{rc.label}」。", "reason": "missing_required"})
 
         mixed_warning = None
         try:

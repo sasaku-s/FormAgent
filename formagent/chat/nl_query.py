@@ -179,6 +179,12 @@ def _extract_person_hint(text: str) -> tuple[str | None, bool]:
         cand = m_check.group(1)
         if cand not in ("本月", "上月", "这个", "全部", "所有", "台账", "材料", "费用", "报销", "出差"):
             return (cand, False)
+    # 兜底匹配无称谓短姓名 + 费用动词（如「赵零出差费多少」「孙缺差旅费多少」）
+    m_plain = re.search(r"^([\u4e00-\u9fa5]{2,3})(?:的)?(?:出差|差旅|报销|办公|住宿)", text)
+    if m_plain:
+        cand = m_plain.group(1)
+        if cand not in ("本月", "上月", "这个", "全部", "所有", "最近", "今天", "昨天", "去年", "今年", "工地", "项目", "公司"):
+            return (cand, False)
     return (None, False)
 
 

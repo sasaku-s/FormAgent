@@ -627,6 +627,20 @@ def merge_draft_with_manual_lock(
             )
 
     role_col = {c.semantic_role: c for c in spec.detail_table.columns if c.semantic_role != "none"}
+    # 检查模板必填明细列（如报销单「票据张数」），提前在追问区提醒，避免提交时突然 422
+    req_detail_cols = [c for c in spec.detail_table.columns if c.required and not c.is_formula_col]
+    for idx, row in enumerate(draft.items):
+        for rc in req_detail_cols:
+            rv = row.get(rc.field_key)
+            if rv is None or str(rv).strip() == "":
+                questions.append(
+                    FollowUpQuestion(
+                        field_key=f"{idx}.{rc.field_key}",
+                        question=f"请补充第 {idx + 1} 行必填列「{rc.label}」。",
+                        reason="missing_required",
+                    )
+                )
+
     if "quantity" in role_col and "unit" in role_col:
         qty_key = role_col["quantity"].field_key
         unit_key = role_col["unit"].field_key

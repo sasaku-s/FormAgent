@@ -111,18 +111,25 @@ def extract_switch_template_hint(text: str) -> str | None:
 
 # ==================== 【块 3】两层动态自动选模板（离线打分 + 可选脱敏 LLM 辅助） ====================
 def _extract_meaningful_tokens(label: str) -> list[str]:
-    """从模板名或字段标签切分出有区分度的中文词块（用于无硬编码通用打分）。"""
-    clean = re.sub(r"[（）()\[\]【】·_\-\s（虚构试用测试版）]+", " ", label or "")
+    """从模板名或字段标签切分出有区分度的中文词块（排除版本/环境修饰词，防误匹配）。"""
+    clean = label or ""
+    # 先移除常见版本、环境与格式修饰词，防止「安全版」误撞「安全巡检」
+    clean = re.sub(r"(?:混合单位|安全版|标准版|通用版|含表尾|带表尾|虚构试用|虚构测试|虚构|试用|测试|示例|新版|旧版)", " ", clean)
+    clean = re.sub(r"[（）()\[\]【】·_\-\s]+", " ", clean)
+    stopwords = {
+        "记录", "申请", "管理", "明细", "表头", "单位", "数量", "金额", "日期", "名称",
+        "说明", "单据", "模板", "安全", "混合", "表尾", "标准", "通用", "汇总", "登记",
+    }
     tokens: list[str] = []
     for part in clean.split():
         p = part.strip()
-        if len(p) >= 2:
+        if len(p) >= 2 and p not in stopwords:
             tokens.append(p)
-        # 提取 2 字语义滑窗提升泛化能力（如「设备巡检记录单」-> 设备/备巡/巡检/记录）
+        # 提取 2 字语义滑窗提升泛化能力（如「设备巡检记录单」-> 设备/巡检）
         if len(p) >= 4:
             for i in range(len(p) - 1):
                 seg = p[i : i + 2]
-                if seg not in ("记录", "申请", "管理", "明细", "表头", "单位", "数量", "金额", "日期", "名称", "说明", "单据", "模板"):
+                if seg not in stopwords:
                     tokens.append(seg)
     return list(dict.fromkeys(tokens))
 
@@ -326,7 +333,7 @@ def route_template(
     second_score = scored[1]["score"] if len(scored) > 1 else 0.0
 
     # 无明显命中 -> 明确告知无匹配并引导去模板中心新建
-    if top["score"] < 2.2:
+    if top["score"] < 2.5:
         return {
             "action": "no_match",
             "selected_template_id": None,
