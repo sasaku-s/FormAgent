@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>FormAgent · 智能表单与台账对话工作台</title>
   <!-- 附加版本号防止浏览器命中旧静态资源缓存 -->
-  <link rel="stylesheet" href="/static/styles.css?v=20261219v2d" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261219v2e" />
 </head>
 <body>
   <div class="app-shell">
@@ -140,15 +140,16 @@
             <div class="card-head">
               <div>
                 <h2>共享台账查询与导出</h2>
-                <p class="card-desc">网页筛选、对话查账与导出报表共用同一套受控只读查询引擎；删除单据可随时从「已删除」恢复。</p>
+                <p class="card-desc">网页筛选、对话查账与导出报表共用同一套受控只读查询引擎。</p>
               </div>
-              <div class="ledger-subtabs" role="tablist" aria-label="台账视图切换">
+              <div id="ledger-subtabs" class="ledger-subtabs hidden" role="tablist" aria-label="台账视图切换">
                 <button id="ledger-tab-active" class="ledger-subtab active" type="button" role="tab" aria-selected="true">已确认台账</button>
                 <button id="ledger-tab-deleted" class="ledger-subtab" type="button" role="tab" aria-selected="false">
                   已删除（回收站）<span id="deleted-count-badge" class="subtab-count hidden">0</span>
                 </button>
               </div>
             </div>
+            <div id="ledger-delete-compat-note" class="muted hidden" style="margin:-4px 0 8px;">当前运行的后台服务暂未加载台账删除接口，删除与回收站功能已自动隐藏；后台服务更新重启后自动启用。</div>
 
             <div id="ledger-active-pane">
             <div class="grid-4">
@@ -329,6 +330,6 @@
   <div id="delete-modal-backdrop" class="modal-backdrop delete-backdrop hidden"></div>
   <div id="delete-record-modal" class="detail-modal delete-confirm-modal hidden" role="alertdialog" aria-modal="true" aria-label="确认删除台账单据"></div>
 
-  <script src="/static/app.js?v=20261219v2d"></script>
+  <script src="/static/app.js?v=20261219v2e"></script>
 </body>
 </html>

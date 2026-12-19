@@ -22,6 +22,7 @@
     currentSession: null,
     currentMessages: [],
     recordStatuses: {},
+    supportsRecordDelete: false,
     ledgerSubTab: "active",
     activeDraftLabel: null,
     pendingDeleteSessionId: null,
@@ -172,7 +173,45 @@
     return Number.isFinite(n) ? n : null;
   }
 
-  // ==================== 【块 2】状态栏、模板列表与视图切换 ====================
+  // ==================== 【块 2】状态栏、后端能力探测、模板列表与视图切换 ====================
+  function applyDeleteCapabilityUI() {
+    // 根据后端真实能力动态显隐删除/回收站入口，避免旧后端下出现不可用按钮或 404 报错
+    const supported = Boolean(state.supportsRecordDelete);
+    const subtabs = document.getElementById("ledger-subtabs");
+    const compatNote = document.getElementById("ledger-delete-compat-note");
+    if (subtabs) subtabs.classList.toggle("hidden", !supported);
+    if (compatNote) compatNote.classList.toggle("hidden", supported);
+    if (!supported) {
+      state.ledgerSubTab = "active";
+      document.getElementById("ledger-active-pane")?.classList.remove("hidden");
+      document.getElementById("ledger-deleted-pane")?.classList.add("hidden");
+      document.getElementById("ledger-tab-active")?.classList.add("active");
+      document.getElementById("ledger-tab-deleted")?.classList.remove("active");
+      closeDeleteConfirmModal();
+    }
+  }
+
+  async function detectRecordDeleteSupport() {
+    // 通过只读 /openapi.json 探测后端是否同时具备删除、恢复与回收站列表接口（绝不盲发 404 请求）
+    try {
+      const resp = await fetch("/openapi.json", { cache: "no-store" });
+      if (!resp.ok) {
+        state.supportsRecordDelete = false;
+      } else {
+        const spec = await resp.json();
+        const paths = spec && spec.paths ? spec.paths : {};
+        const hasDel = Boolean(paths["/api/records/{record_id}/delete"]?.post);
+        const hasRes = Boolean(paths["/api/records/{record_id}/restore"]?.post);
+        const hasList = Boolean(paths["/api/records-deleted"]?.get);
+        state.supportsRecordDelete = hasDel && hasRes && hasList;
+      }
+    } catch {
+      state.supportsRecordDelete = false;
+    }
+    applyDeleteCapabilityUI();
+    return state.supportsRecordDelete;
+  }
+
   async function refreshStatus() {
     const data = await apiFetch("/api/status");
     state.status = data;
@@ -273,8 +312,10 @@
     document.getElementById("topbar-view-title").textContent = titleMap[target];
     document.getElementById("back-to-chat-btn").classList.toggle("hidden", target === "chat");
     if (target === "ledger") {
-      // 进入台账视图时刷新回收站数量角标
-      refreshDeletedRecords({ onlyBadge: state.ledgerSubTab !== "deleted" }).catch(() => {});
+      // 仅在后端支持删除能力时刷新回收站数量角标，旧后端零 404 报错
+      if (state.supportsRecordDelete) {
+        refreshDeletedRecords({ onlyBadge: state.ledgerSubTab !== "deleted" }).catch(() => {});
+      }
     }
     closeMobileSidebar();
   }
@@ -1205,7 +1246,9 @@
     }
     // 2. 同步刷新台账状态与回收站数量角标
     await refreshStatus().catch(() => {});
-    await refreshDeletedRecords({ onlyBadge: state.ledgerSubTab !== "deleted" }).catch(() => {});
+    if (state.supportsRecordDelete) {
+      await refreshDeletedRecords({ onlyBadge: state.ledgerSubTab !== "deleted" }).catch(() => {});
+    }
     if (state.currentView === "ledger" && state.ledgerSubTab === "active" && document.getElementById("query-template-select")?.value) {
       document.getElementById("query-run-btn")?.click();
     }
@@ -1216,6 +1259,10 @@
   }
 
   async function restoreRecordById(recordId, { reopenDetail = false } = {}) {
+    if (!state.supportsRecordDelete) {
+      showToast("当前后台服务暂未加载恢复接口，重启更新后可用。", "info");
+      return;
+    }
     try {
       const res = await apiFetch(`/api/records/${encodeURIComponent(recordId)}/restore`, {
         method: "POST",
@@ -1231,6 +1278,10 @@
   }
 
   async function openDeleteRecordConfirm(detailOrId) {
+    if (!state.supportsRecordDelete) {
+      showToast("当前后台服务暂未加载删除接口，重启更新后可用。", "info");
+      return;
+    }
     let detail = detailOrId;
     if (typeof detailOrId === "string") {
       try {
@@ -1310,8 +1361,31 @@
   }
 
   async function refreshDeletedRecords({ onlyBadge = false } = {}) {
+    if (!state.supportsRecordDelete) return;
     const filterTid = document.getElementById("deleted-template-filter")?.value || "";
-    const allRes = await apiFetch("/api/records-deleted");
+    let allRes;
+    try {
+      const resp = await fetch("/api/records-deleted");
+      if (resp.status === 404 || resp.status === 405) {
+        // 运行时兜底：若服务不支持回收站接口，立即降级隐藏入口且不弹报错
+        state.supportsRecordDelete = false;
+        applyDeleteCapabilityUI();
+        return;
+      }
+      if (!resp.ok) {
+        let detail = `请求失败 (${resp.status})`;
+        const ct = resp.headers.get("content-type") || "";
+        if (ct.includes("application/json")) {
+          const err = await resp.json();
+          detail = err.detail || JSON.stringify(err);
+        }
+        throw new Error(detail);
+      }
+      allRes = await resp.json();
+    } catch (err) {
+      if (!onlyBadge) throw err;
+      return;
+    }
     const allCount = (allRes.records || []).length;
     const badge = document.getElementById("deleted-count-badge");
     if (badge) {
@@ -1337,6 +1411,10 @@
   }
 
   function switchLedgerSubTab(tab) {
+    if (!state.supportsRecordDelete && tab === "deleted") {
+      applyDeleteCapabilityUI();
+      return;
+    }
     state.ledgerSubTab = tab === "deleted" ? "deleted" : "active";
     const isDel = state.ledgerSubTab === "deleted";
     document.getElementById("ledger-tab-active").classList.toggle("active", !isDel);
@@ -1383,7 +1461,7 @@
           <h3>单据详情：#${escapeHtml(detail.seq_no)} / ${escapeHtml(detail.record_id)}（${escapeHtml(detail.template_name)} v${escapeHtml(detail.version_no)}） ${isDeleted ? '<span class="chip chip-deleted">已删除</span>' : ""}</h3>
           <button type="button" id="close-detail-modal-btn" class="btn btn-ghost btn-sm">关闭 (Esc)</button>
         </div>
-        ${isDeleted ? `<div class="deleted-banner"><span>该单据已于 <strong class="num-text">${escapeHtml(detail.deleted_at || "")}</strong> 删除${detail.deleted_reason ? `（原因：${escapeHtml(detail.deleted_reason)}）` : ""}，当前不计入新查询、统计与导出；原件与编号已保留。</span><button type="button" id="detail-restore-btn" class="btn btn-primary btn-sm">恢复单据</button></div>` : ""}
+        ${(isDeleted && state.supportsRecordDelete) ? `<div class="deleted-banner"><span>该单据已于 <strong class="num-text">${escapeHtml(detail.deleted_at || "")}</strong> 删除${detail.deleted_reason ? `（原因：${escapeHtml(detail.deleted_reason)}）` : ""}，当前不计入新查询、统计与导出；原件与编号已保留。</span><button type="button" id="detail-restore-btn" class="btn btn-primary btn-sm">恢复单据</button></div>` : (isDeleted ? `<div class="deleted-banner"><span>该单据已于 <strong class="num-text">${escapeHtml(detail.deleted_at || "")}</strong> 删除，当前后台服务暂未加载恢复接口。</span></div>` : "")}
         <div class="detail-kv-grid">${hdrCards || '<div class="muted">无表头字段</div>'}</div>
         <div class="table-wrap" style="margin-top:0;">
           <table><thead><tr><th class="num-cell">行序</th><th>品名/科目</th><th class="num-cell">数量</th><th>单位</th><th class="num-cell">单价</th><th class="num-cell">金额</th></tr></thead><tbody>${itemRows}</tbody></table>
@@ -1392,7 +1470,7 @@
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             ${detail.generated_file_path ? `<a class="btn btn-secondary btn-sm" href="/api/records/${encodeURIComponent(detail.record_id)}/download" download>${isDeleted ? "下载归档原件" : "下载原格式文件"}</a>` : ""}
           </div>
-          ${(!isDeleted && detail.status === "committed") ? '<button type="button" id="detail-delete-btn" class="btn btn-danger-outline btn-sm">删除整单（可恢复）</button>' : ""}
+          ${(state.supportsRecordDelete && !isDeleted && detail.status === "committed") ? '<button type="button" id="detail-delete-btn" class="btn btn-danger-outline btn-sm">删除整单（可恢复）</button>' : ""}
         </div>
         <h4 style="margin:12px 0 4px;font-size:13px;">修订与删除审计历史</h4>
         <ul class="rev-list">${historyHtml}</ul>
@@ -1633,7 +1711,10 @@
           let html = '<table><thead><tr><th>流水号</th><th>日期</th><th>核心对象</th><th>来源</th><th class="num-cell">整单金额</th><th class="num-cell">筛选小计</th><th>操作</th></tr></thead><tbody>';
           res.matched_records.forEach((r) => {
             const sm = SOURCE_LABELS[r.source_type] || { text: r.source_type, cls: "badge-legacy" };
-            html += `<tr><td class="num-text">${escapeHtml(r.seq_no)}</td><td class="num-text">${escapeHtml(r.record_date || "")}</td><td>${escapeHtml(r.primary_subject || "")}</td><td><span class="data-badge ${sm.cls}">${escapeHtml(sm.text)}</span></td><td class="num-cell">${escapeHtml(r.computed_total_amount ?? "缺价")}</td><td class="num-cell">${escapeHtml(r.matched_subtotal_amount ?? "缺价")}</td><td><div class="table-action-cell"><button type="button" class="btn btn-secondary btn-sm rec-det-btn" data-rid="${escapeHtml(r.record_id)}">查看详情</button><button type="button" class="btn btn-danger-outline btn-sm rec-del-btn" data-rid="${escapeHtml(r.record_id)}">删除</button><a class="inline-dl-link" href="/api/records/${encodeURIComponent(r.record_id)}/download" download>下载</a></div></td></tr>`;
+            const delBtnHtml = state.supportsRecordDelete
+              ? `<button type="button" class="btn btn-danger-outline btn-sm rec-del-btn" data-rid="${escapeHtml(r.record_id)}">删除</button>`
+              : "";
+            html += `<tr><td class="num-text">${escapeHtml(r.seq_no)}</td><td class="num-text">${escapeHtml(r.record_date || "")}</td><td>${escapeHtml(r.primary_subject || "")}</td><td><span class="data-badge ${sm.cls}">${escapeHtml(sm.text)}</span></td><td class="num-cell">${escapeHtml(r.computed_total_amount ?? "缺价")}</td><td class="num-cell">${escapeHtml(r.matched_subtotal_amount ?? "缺价")}</td><td><div class="table-action-cell"><button type="button" class="btn btn-secondary btn-sm rec-det-btn" data-rid="${escapeHtml(r.record_id)}">查看详情</button>${delBtnHtml}<a class="inline-dl-link" href="/api/records/${encodeURIComponent(r.record_id)}/download" download>下载</a></div></td></tr>`;
           });
           tblBox.innerHTML = html + "</tbody></table>";
           tblBox.querySelectorAll(".rec-det-btn").forEach((b) => { b.onclick = () => loadRecordDetail(b.dataset.rid); });
@@ -1787,6 +1868,7 @@
     bindEvents();
     try {
       await refreshStatus();
+      await detectRecordDeleteSupport();
       await refreshTemplates();
       await refreshSessions();
       if (state.sessions.length) {
