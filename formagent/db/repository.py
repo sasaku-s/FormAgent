@@ -679,12 +679,13 @@ class FormRepository:
 
             if existing:
                 if existing["status"] == "committed":
-                    # 已完成提交，直接幂等重放原结果，绝不新增第二笔记录
+                    # 已完成提交（含已软删除记录），直接幂等重放原结果，绝不新增第二笔记录或绕过软删除
                     return {
                         "action": "replay",
                         "record_id": existing["record_id"],
                         "seq_no": int(existing["seq_no"]),
                         "status": "committed",
+                        "is_deleted": bool(existing["deleted_at"]),
                         "generated_file_path": existing["generated_file_path"],
                         "computed_total_amount": existing["computed_total_amount"],
                         "missing_price_count": int(existing["missing_price_count"]),
@@ -989,6 +990,16 @@ class FormRepository:
                 "SELECT * FROM record_revisions WHERE record_id = ? ORDER BY created_at DESC",
                 (record_id,),
             ).fetchall()
+            # 读取与该单据相关的关键审计日志（提交 / 软删除 / 恢复）
+            audits = conn.execute(
+                """
+                SELECT log_id, event_type, detail_json, created_at
+                FROM audit_logs
+                WHERE target_id = ? AND event_type IN ('record_committed', 'record_deleted', 'record_restored')
+                ORDER BY created_at DESC, log_id DESC
+                """,
+                (record_id,),
+            ).fetchall()
 
         return {
             "record_id": rec["record_id"],
@@ -1000,6 +1011,9 @@ class FormRepository:
             "version_no": rec["version_no"],
             "orig_file_path": rec["orig_file_path"],
             "status": rec["status"],
+            "is_deleted": bool(rec["deleted_at"]),
+            "deleted_at": rec["deleted_at"],
+            "deleted_reason": rec["deleted_reason"],
             "source_type": rec["source_type"],
             "import_batch_id": rec["import_batch_id"],
             "source_sheet": rec["source_sheet"],
@@ -1044,6 +1058,254 @@ class FormRepository:
                 }
                 for rv in revisions
             ],
+            "audit_events": [
+                {
+                    "log_id": au["log_id"],
+                    "event_type": au["event_type"],
+                    "detail": json.loads(au["detail_json"] or "{}"),
+                    "created_at": au["created_at"],
+                }
+                for au in audits
+            ],
+        }
+
+    # ---------- 3.5b 单据整单可恢复删除、恢复与状态查询 ----------
+    def soft_delete_record(
+        self,
+        record_id: str,
+        *,
+        reason: str = "",
+        actor: str = "local_user",
+    ) -> dict[str, Any]:
+        """
+        对单笔已确认台账单据执行整单可恢复删除（软删除）。
+
+        安全边界：
+            - 保留原生成文件、明细行、字段索引、流水号 seq_no、幂等键与全部审计记录；
+            - 仅标记 deleted_at / deleted_reason 并递增 cache_epoch；
+            - 对已删除单据重复调用安全幂等返回 already_deleted=True，不写重复审计。
+        """
+        clean_reason = (reason or "").strip()[:200]
+        now = utc_now_iso()
+        with self.db.write_transaction() as conn:
+            rec = conn.execute(
+                "SELECT * FROM form_records WHERE record_id = ?",
+                (record_id,),
+            ).fetchone()
+            if not rec:
+                raise LookupError(f"未找到单据记录：{record_id}")
+            if rec["status"] != "committed":
+                raise RuntimeError(f"单据当前状态为 {rec['status']}，仅已确认入账单据支持软删除。")
+            if rec["deleted_at"]:
+                # 重复删除安全幂等返回，避免重复刷新时间戳或堆积噪音审计
+                return {
+                    "status": "ok",
+                    "already_deleted": True,
+                    "record_id": rec["record_id"],
+                    "seq_no": int(rec["seq_no"]),
+                    "deleted_at": rec["deleted_at"],
+                    "deleted_reason": rec["deleted_reason"] or "",
+                    "message": f"单据 #{rec['seq_no']} 已处于已删除状态，未重复操作。",
+                }
+
+            item_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM form_line_items WHERE record_id = ?",
+                    (record_id,),
+                ).fetchone()[0]
+            )
+            conn.execute(
+                """
+                UPDATE form_records
+                SET deleted_at = ?, deleted_reason = ?, updated_at = ?
+                WHERE record_id = ?
+                """,
+                (now, clean_reason, now, record_id),
+            )
+            # 写入独立审计事件，记录删前关键信息与受影响明细行数
+            self._log_audit(
+                conn,
+                "record_deleted",
+                record_id,
+                {
+                    "seq_no": int(rec["seq_no"]),
+                    "template_id": rec["template_id"],
+                    "record_date": rec["record_date"],
+                    "primary_subject": rec["primary_subject"],
+                    "computed_total_amount": rec["computed_total_amount"],
+                    "item_count": item_cnt,
+                    "reason": clean_reason,
+                    "actor": actor,
+                    "deleted_at": now,
+                },
+            )
+        # 刷新查询缓存版本号，确保后续查询/统计/导出立即排除该单据
+        self.db.bump_cache_epoch()
+        return {
+            "status": "ok",
+            "already_deleted": False,
+            "record_id": record_id,
+            "seq_no": int(rec["seq_no"]),
+            "item_count": item_cnt,
+            "deleted_at": now,
+            "deleted_reason": clean_reason,
+            "message": f"已将单据 #{rec['seq_no']}（含 {item_cnt} 行明细）移入已删除列表，原件与编号已保留，可随时恢复。",
+        }
+
+    def restore_record(
+        self,
+        record_id: str,
+        *,
+        reason: str = "",
+        actor: str = "local_user",
+    ) -> dict[str, Any]:
+        """
+        将已软删除的单据恢复为正常已确认状态（保留原编号与原件，精确计入一次）。
+
+        对未删除单据重复调用安全幂等返回 already_active=True，不写重复审计。
+        """
+        clean_reason = (reason or "").strip()[:200]
+        now = utc_now_iso()
+        with self.db.write_transaction() as conn:
+            rec = conn.execute(
+                "SELECT * FROM form_records WHERE record_id = ?",
+                (record_id,),
+            ).fetchone()
+            if not rec:
+                raise LookupError(f"未找到单据记录：{record_id}")
+            if rec["status"] != "committed":
+                raise RuntimeError(f"单据当前状态为 {rec['status']}，不支持恢复。")
+            if not rec["deleted_at"]:
+                # 重复恢复安全幂等返回
+                return {
+                    "status": "ok",
+                    "already_active": True,
+                    "record_id": rec["record_id"],
+                    "seq_no": int(rec["seq_no"]),
+                    "message": f"单据 #{rec['seq_no']} 当前已处于正常已确认状态，无需重复恢复。",
+                }
+
+            prev_del_at = rec["deleted_at"]
+            prev_del_reason = rec["deleted_reason"] or ""
+            conn.execute(
+                """
+                UPDATE form_records
+                SET deleted_at = NULL, deleted_reason = NULL, updated_at = ?
+                WHERE record_id = ?
+                """,
+                (now, record_id),
+            )
+            self._log_audit(
+                conn,
+                "record_restored",
+                record_id,
+                {
+                    "seq_no": int(rec["seq_no"]),
+                    "template_id": rec["template_id"],
+                    "previous_deleted_at": prev_del_at,
+                    "previous_deleted_reason": prev_del_reason,
+                    "reason": clean_reason or "从已删除列表恢复",
+                    "actor": actor,
+                    "restored_at": now,
+                },
+            )
+        # 刷新查询缓存版本号，确保后续查询/统计/导出立即恢复计入该单据（精确一次）
+        self.db.bump_cache_epoch()
+        return {
+            "status": "ok",
+            "already_active": False,
+            "record_id": record_id,
+            "seq_no": int(rec["seq_no"]),
+            "restored_at": now,
+            "message": f"已恢复单据 #{rec['seq_no']}，已重新计入台账查询、统计与导出。",
+        }
+
+    def list_deleted_records(self, template_id: str | None = None) -> list[dict[str, Any]]:
+        """
+        只读列出已软删除（回收站）的台账单据清单，按删除时间倒序排列。
+        """
+        params: list[Any] = []
+        tpl_filter = ""
+        if template_id:
+            tpl_filter = "AND r.template_id = ?"
+            params.append(template_id)
+
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    r.record_id,
+                    r.seq_no,
+                    r.template_id,
+                    t.name AS template_name,
+                    v.version_no,
+                    r.source_type,
+                    r.record_date,
+                    r.primary_subject,
+                    r.computed_total_amount,
+                    r.missing_price_count,
+                    r.generated_file_path,
+                    r.deleted_at,
+                    r.deleted_reason,
+                    r.created_at,
+                    (SELECT COUNT(*) FROM form_line_items li WHERE li.record_id = r.record_id) AS item_count
+                FROM form_records r
+                JOIN templates t ON t.template_id = r.template_id
+                JOIN template_versions v ON v.version_id = r.version_id
+                WHERE r.status = 'committed' AND r.deleted_at IS NOT NULL {tpl_filter}
+                ORDER BY r.deleted_at DESC, r.seq_no DESC
+                """,
+                params,
+            ).fetchall()
+        return [
+            {
+                "record_id": r["record_id"],
+                "seq_no": int(r["seq_no"]),
+                "template_id": r["template_id"],
+                "template_name": r["template_name"],
+                "version_no": int(r["version_no"]),
+                "source_type": r["source_type"],
+                "record_date": r["record_date"],
+                "primary_subject": r["primary_subject"],
+                "computed_total_amount": r["computed_total_amount"],
+                "missing_price_count": int(r["missing_price_count"]),
+                "item_count": int(r["item_count"]),
+                "has_file": bool(r["generated_file_path"]),
+                "deleted_at": r["deleted_at"],
+                "deleted_reason": r["deleted_reason"] or "",
+                "created_at": r["created_at"],
+                "is_deleted": True,
+            }
+            for r in rows
+        ]
+
+    def get_record_statuses(self, record_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """
+        批量只读查询一组单据的实时状态（供聊天历史卡片标注“已删除”，避免误导与旧卡绕过）。
+        """
+        clean_ids = list(dict.fromkeys(str(rid).strip() for rid in record_ids if rid and str(rid).strip()))
+        if not clean_ids:
+            return {}
+        placeholders = ",".join("?" for _ in clean_ids)
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT record_id, seq_no, status, deleted_at, deleted_reason
+                FROM form_records
+                WHERE record_id IN ({placeholders})
+                """,
+                clean_ids,
+            ).fetchall()
+        return {
+            r["record_id"]: {
+                "exists": True,
+                "seq_no": int(r["seq_no"]),
+                "status": r["status"],
+                "is_deleted": bool(r["deleted_at"]),
+                "deleted_at": r["deleted_at"],
+                "deleted_reason": r["deleted_reason"] or "",
+            }
+            for r in rows
         }
 
     # ---------- 3.6 托管来源与导入批次查询 ----------

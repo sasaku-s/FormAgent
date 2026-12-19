@@ -111,6 +111,20 @@ class DatabaseManager:
                 conn.execute("PRAGMA busy_timeout = 30000;")
                 # 执行幂等建表脚本（CREATE TABLE IF NOT EXISTS）
                 conn.executescript(schema_sql)
+                # 存量兼容：为既有数据库补齐软删除字段 deleted_at / deleted_reason（零重建表、零数据丢失）
+                rec_cols = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(form_records)").fetchall()
+                }
+                if "deleted_at" not in rec_cols:
+                    conn.execute("ALTER TABLE form_records ADD COLUMN deleted_at TEXT NULL")
+                if "deleted_reason" not in rec_cols:
+                    conn.execute("ALTER TABLE form_records ADD COLUMN deleted_reason TEXT NULL")
+                # 在确认字段就绪后补建联合索引，加快有效记录筛选与回收站查询
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_records_active_deleted "
+                    "ON form_records(template_id, status, deleted_at, record_date)"
+                )
             finally:
                 # 确保连接及时关闭释放文件句柄
                 conn.close()

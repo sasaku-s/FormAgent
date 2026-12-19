@@ -21,6 +21,8 @@
     currentSessionId: null,
     currentSession: null,
     currentMessages: [],
+    recordStatuses: {},
+    ledgerSubTab: "active",
     activeDraftLabel: null,
     pendingDeleteSessionId: null,
     scannedTemplate: null,
@@ -241,6 +243,19 @@
         if (prev && state.templates.some((x) => x.template_id === prev)) sel.value = prev;
       }
     }
+    // 同步回收站按模板筛选下拉
+    const delSel = document.getElementById("deleted-template-filter");
+    if (delSel) {
+      const prevDel = delSel.value;
+      delSel.innerHTML = '<option value="">全部模板</option>';
+      state.templates.forEach((t) => {
+        const o = document.createElement("option");
+        o.value = t.template_id;
+        o.textContent = t.name;
+        delSel.appendChild(o);
+      });
+      if (prevDel && state.templates.some((x) => x.template_id === prevDel)) delSel.value = prevDel;
+    }
     refreshQueryCustomFieldOptions();
   }
 
@@ -257,7 +272,16 @@
     const titleMap = { chat: "智能填表与查账对话", ledger: "台账查询与旧表续记", templates: "模板中心" };
     document.getElementById("topbar-view-title").textContent = titleMap[target];
     document.getElementById("back-to-chat-btn").classList.toggle("hidden", target === "chat");
+    if (target === "ledger") {
+      // 进入台账视图时刷新回收站数量角标
+      refreshDeletedRecords({ onlyBadge: state.ledgerSubTab !== "deleted" }).catch(() => {});
+    }
     closeMobileSidebar();
+  }
+
+  function closeDeleteConfirmModal() {
+    document.getElementById("delete-record-modal").classList.add("hidden");
+    document.getElementById("delete-modal-backdrop").classList.add("hidden");
   }
 
   function closeOverlays() {
@@ -265,6 +289,7 @@
     document.getElementById("toggle-runtime-info-btn").setAttribute("aria-expanded", "false");
     document.getElementById("llm-drawer").classList.add("hidden");
     document.getElementById("llm-drawer-backdrop").classList.add("hidden");
+    closeDeleteConfirmModal();
     document.getElementById("record-detail-modal").classList.add("hidden");
     document.getElementById("detail-modal-backdrop").classList.add("hidden");
     closeMobileSidebar();
@@ -370,6 +395,7 @@
     state.currentSessionId = sessionId;
     state.currentSession = data.session;
     state.currentMessages = data.messages || [];
+    state.recordStatuses = data.record_statuses || {};
     state.activeDraftLabel = data.active_draft_label || null;
     renderSessionList();
     renderChatArea();
@@ -932,10 +958,18 @@
 
       acts.append(commitBtn, previewBtn);
     } else if (pl.committed_record_id) {
+      const liveSt = state.recordStatuses?.[pl.committed_record_id];
+      const isDel = Boolean(liveSt && liveSt.is_deleted);
+      if (isDel) {
+        const delChip = document.createElement("span");
+        delChip.className = "chip chip-deleted";
+        delChip.textContent = "该单据已删除（不计入新统计）";
+        titleRow.querySelector(".card-title-left")?.appendChild(delChip);
+      }
       const viewBtn = document.createElement("button");
       viewBtn.type = "button";
       viewBtn.className = "btn btn-secondary btn-sm";
-      viewBtn.textContent = "查看已入账原单";
+      viewBtn.textContent = isDel ? "查看已删除原单 / 恢复" : "查看已入账原单";
       viewBtn.onclick = () => loadRecordDetail(pl.committed_record_id);
       acts.appendChild(viewBtn);
     }
@@ -945,36 +979,39 @@
 
   function renderCommitReceiptCard(msg) {
     const pl = msg.payload || {};
+    const liveSt = state.recordStatuses?.[pl.record_id];
+    const isDeleted = Boolean(liveSt && liveSt.is_deleted);
     const card = document.createElement("div");
-    card.className = "chat-card chat-card-receipt";
+    card.className = "chat-card chat-card-receipt" + (isDeleted ? " card-record-deleted" : "");
     card.innerHTML = `
       <div class="card-title-row">
         <div class="card-title-left">
-          <span class="chip chip-ok">已入账</span>
+          ${isDeleted ? '<span class="chip chip-deleted">已删除（不计入新统计）</span>' : '<span class="chip chip-ok">已入账</span>'}
           <span class="card-title-text">${escapeHtml(pl.template_name || "正式单据")}</span>
           ${pl.replayed ? '<span class="chip chip-warn">重复提交已防重放</span>' : ""}
         </div>
         <span class="num-text" style="font-size:12px;">流水号 #${escapeHtml(pl.seq_no ?? "-")}</span>
       </div>
+      ${isDeleted ? `<div class="muted" style="color:#991b1b;margin-bottom:6px;">该单据已于 ${escapeHtml(formatShortTime(liveSt.deleted_at))} 移入已删除列表${liveSt.deleted_reason ? `（原因：${escapeHtml(liveSt.deleted_reason)}）` : ""}，原件与编号已保留，可查看详情后恢复。</div>` : ""}
       <div class="receipt-meta">
         <span>单据编号：<strong class="num-text">${escapeHtml(pl.record_id || "-")}</strong></span>
-        <span>入账总额：<strong class="num-text">${escapeHtml(formatMoney(pl.computed_total_amount))}</strong></span>
+        <span>${isDeleted ? "原入账总额：" : "入账总额："}<strong class="num-text">${escapeHtml(formatMoney(pl.computed_total_amount))}</strong></span>
         <span>缺价行数：<strong class="num-text">${escapeHtml(pl.missing_price_count ?? 0)}</strong></span>
       </div>
     `;
     const acts = document.createElement("div");
     acts.className = "actions";
     const dlBtn = document.createElement("a");
-    dlBtn.className = "btn btn-success";
+    dlBtn.className = isDeleted ? "btn btn-secondary" : "btn btn-success";
     dlBtn.href = pl.download_url || `/api/records/${encodeURIComponent(pl.record_id)}/download`;
     dlBtn.setAttribute("download", "");
-    dlBtn.textContent = "下载原格式文件";
-    dlBtn.onclick = () => showToast("已触发原格式文件下载", "info");
+    dlBtn.textContent = isDeleted ? "下载归档原件" : "下载原格式文件";
+    dlBtn.onclick = () => showToast(isDeleted ? "已触发归档原件下载" : "已触发原格式文件下载", "info");
 
     const detBtn = document.createElement("button");
     detBtn.type = "button";
-    detBtn.className = "btn btn-secondary";
-    detBtn.textContent = "查看原单详情";
+    detBtn.className = isDeleted ? "btn btn-primary" : "btn btn-secondary";
+    detBtn.textContent = isDeleted ? "查看原单 / 恢复" : "查看原单详情";
     detBtn.onclick = () => loadRecordDetail(pl.record_id);
     acts.append(dlBtn, detBtn);
     card.appendChild(acts);
@@ -984,7 +1021,15 @@
   function renderQueryResultCard(msg) {
     const pl = msg.payload || {};
     const card = document.createElement("div");
-    card.className = "chat-card chat-card-query";
+    // 识别历史查询快照中现已被删除的单据，实时标注避免误导用户
+    const deletedRefIds = new Set();
+    for (const rec of pl.matched_records || []) {
+      if (state.recordStatuses?.[rec.record_id]?.is_deleted) deletedRefIds.add(rec.record_id);
+    }
+    for (const it of pl.matched_items || []) {
+      if (state.recordStatuses?.[it.record_id]?.is_deleted) deletedRefIds.add(it.record_id);
+    }
+    card.className = "chat-card chat-card-query" + (deletedRefIds.size ? " card-record-deleted" : "");
 
     const chipsHtml = (pl.condition_chips || []).map((c) => `<span class="chip chip-info">${escapeHtml(c)}</span>`).join("");
     const wholeNotice =
@@ -994,15 +1039,20 @@
       Math.abs(Number(pl.distinct_whole_records_amount) - Number(pl.matched_total_amount)) > 0.0001
         ? `<div class="muted">口径核对：所属整单参考总额（含未命中明细）为 <strong class="num-text">${escapeHtml(formatMoney(pl.distinct_whole_records_amount))}</strong>，未混入本次统计。</div>`
         : "";
+    const deletedNotice = deletedRefIds.size
+      ? `<div class="conflict-box" style="margin-top:8px;"><strong>历史快照提示：</strong>本结果中含 <strong class="num-text">${deletedRefIds.size}</strong> 笔现已删除的单据（下列已标「已删除」）。此处数字仅代表查询当时快照；重新提问或导出将按最新台账自动排除。</div>`
+      : "";
 
     card.innerHTML = `
       <div class="card-title-row">
         <div class="card-title-left">
           <span class="card-title-text">已确认台账查询结论</span>
           <span class="chip">只读权威口径</span>
+          ${deletedRefIds.size ? `<span class="chip chip-deleted">含 ${deletedRefIds.size} 笔已删除快照</span>` : ""}
         </div>
         <span class="muted num-text">${escapeHtml(pl.distinct_record_count ?? 0)} 单 · ${escapeHtml(pl.matched_item_count ?? 0)} 行明细</span>
       </div>
+      ${deletedNotice}
       <div class="query-headline">${escapeHtml(pl.headline || "暂无匹配记录")}</div>
       ${wholeNotice}
       <div class="chip-row">${chipsHtml}</div>
@@ -1017,8 +1067,9 @@
       wrap.className = "table-wrap";
       let html = `<table><thead><tr><th>单号</th><th>日期</th><th>类别/品名</th><th class="num-cell">数量</th><th>单位</th><th class="num-cell">金额</th></tr></thead><tbody>`;
       items.forEach((it) => {
+        const rowDel = Boolean(it.record_id && state.recordStatuses?.[it.record_id]?.is_deleted);
         const amtTxt = it.amount !== null && it.amount !== undefined ? formatMoney(it.amount) : (it.missing_price ? "缺价" : "-");
-        html += `<tr><td class="num-text">#${escapeHtml(it.seq_no ?? "-")}</td><td class="num-text">${escapeHtml(it.record_date || "")}</td><td>${escapeHtml(it.material_or_item || "")}</td><td class="num-cell">${escapeHtml(it.quantity ?? "")}</td><td>${escapeHtml(it.unit || "")}</td><td class="num-cell">${escapeHtml(amtTxt)}</td></tr>`;
+        html += `<tr class="${rowDel ? "deleted-row-muted" : ""}"><td class="num-text no-strike">#${escapeHtml(it.seq_no ?? "-")}${rowDel ? ' <span class="chip chip-deleted" style="font-size:10px;padding:1px 5px;">已删除</span>' : ""}</td><td class="num-text">${escapeHtml(it.record_date || "")}</td><td>${escapeHtml(it.material_or_item || "")}</td><td class="num-cell">${escapeHtml(it.quantity ?? "")}</td><td>${escapeHtml(it.unit || "")}</td><td class="num-cell">${escapeHtml(amtTxt)}</td></tr>`;
       });
       html += `</tbody></table>`;
       wrap.innerHTML = html;
@@ -1029,10 +1080,11 @@
     const acts = document.createElement("div");
     acts.className = "actions";
     (pl.matched_records || []).slice(0, 4).forEach((rec) => {
+      const rDel = Boolean(state.recordStatuses?.[rec.record_id]?.is_deleted);
       const viewBtn = document.createElement("button");
       viewBtn.type = "button";
-      viewBtn.className = "btn btn-secondary btn-sm";
-      viewBtn.textContent = `查看原单 #${rec.seq_no}`;
+      viewBtn.className = rDel ? "btn btn-danger-outline btn-sm" : "btn btn-secondary btn-sm";
+      viewBtn.textContent = rDel ? `原单 #${rec.seq_no}（已删除/恢复）` : `查看原单 #${rec.seq_no}`;
       viewBtn.onclick = () => loadRecordDetail(rec.record_id);
       acts.appendChild(viewBtn);
 
@@ -1040,7 +1092,7 @@
       dlA.className = "btn btn-ghost btn-sm";
       dlA.href = rec.download_url || `/api/records/${encodeURIComponent(rec.record_id)}/download`;
       dlA.setAttribute("download", "");
-      dlA.textContent = `下载 #${rec.seq_no}`;
+      dlA.textContent = rDel ? `归档 #${rec.seq_no}` : `下载 #${rec.seq_no}`;
       acts.appendChild(dlA);
     });
 
@@ -1087,6 +1139,7 @@
     state.currentSessionId = detail.session.session_id;
     state.currentSession = detail.session;
     state.currentMessages = detail.messages || [];
+    state.recordStatuses = detail.record_statuses || {};
     state.activeDraftLabel = detail.active_draft_label || null;
     refreshSessions().catch(() => {});
     renderChatArea();
@@ -1137,12 +1190,162 @@
     await sendChatMessage({ text });
   }
 
-  // ==================== 【块 5】统一单据详情与修订历史弹窗 ====================
+  // ==================== 【块 5】统一单据详情、修订历史、整单删除确认与恢复 ====================
   function formatSnapshotWithLabels(obj, labelMap) {
     if (!obj || typeof obj !== "object") return "无";
     const entries = Object.entries(obj);
     if (!entries.length) return "无";
     return entries.map(([k, v]) => `${labelMap[k] || k}：${typeof v === "object" && v !== null ? JSON.stringify(v) : String(v ?? "")}`).join("；");
+  }
+
+  async function syncViewsAfterRecordMutation(refreshModalRecordId = null) {
+    // 1. 同步刷新当前会话实时单据状态（确保历史卡片立即标清「已删除 / 已恢复」）
+    if (state.currentSessionId) {
+      await openSession(state.currentSessionId).catch(() => {});
+    }
+    // 2. 同步刷新台账状态与回收站数量角标
+    await refreshStatus().catch(() => {});
+    await refreshDeletedRecords({ onlyBadge: state.ledgerSubTab !== "deleted" }).catch(() => {});
+    if (state.currentView === "ledger" && state.ledgerSubTab === "active" && document.getElementById("query-template-select")?.value) {
+      document.getElementById("query-run-btn")?.click();
+    }
+    // 3. 如需刷新已打开的详情弹窗，重新拉取最新详情
+    if (refreshModalRecordId) {
+      await loadRecordDetail(refreshModalRecordId);
+    }
+  }
+
+  async function restoreRecordById(recordId, { reopenDetail = false } = {}) {
+    try {
+      const res = await apiFetch(`/api/records/${encodeURIComponent(recordId)}/restore`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: "界面人工恢复" }),
+      });
+      showToast(res.message || "已恢复单据", res.already_active ? "info" : "success");
+      setFeedbackBanner("ledger-feedback", res.message || "已恢复单据", "success");
+      await syncViewsAfterRecordMutation(reopenDetail ? recordId : null);
+    } catch (err) {
+      showToast("恢复单据失败：" + err.message, "error");
+    }
+  }
+
+  async function openDeleteRecordConfirm(detailOrId) {
+    let detail = detailOrId;
+    if (typeof detailOrId === "string") {
+      try {
+        detail = await apiFetch(`/api/records/${encodeURIComponent(detailOrId)}`);
+      } catch (err) {
+        return showToast("读取待删除单据详情失败：" + err.message, "error");
+      }
+    }
+    if (!detail) return;
+    if (detail.is_deleted) {
+      showToast(`单据 #${detail.seq_no} 已在已删除列表中，无需重复删除`, "info");
+      return;
+    }
+
+    const modal = document.getElementById("delete-record-modal");
+    const backdrop = document.getElementById("delete-modal-backdrop");
+    const items = detail.items || [];
+    const itemRows = items
+      .map((it) => `<tr><td class="num-text">${escapeHtml(it.row_index + 1)}</td><td>${escapeHtml(it.material_or_item || "")}</td><td class="num-cell">${escapeHtml(it.quantity ?? "")}</td><td>${escapeHtml(it.unit || "")}</td><td class="num-cell">${escapeHtml(it.amount ?? (it.missing_price ? "缺价" : ""))}</td></tr>`)
+      .join("") || '<tr><td colspan="5" class="muted">无明细行</td></tr>';
+
+    modal.innerHTML = `
+      <div class="detail-head">
+        <h3>确认删除整单（可随时恢复）：#${escapeHtml(detail.seq_no)}</h3>
+        <button type="button" id="cancel-delete-x-btn" class="btn btn-ghost btn-sm">关闭</button>
+      </div>
+      <div class="conflict-box" style="margin-top:0;margin-bottom:10px;">
+        确认后，以下整笔单据及 <strong>${escapeHtml(items.length)} 行全部明细</strong>将移入「已删除（回收站）」，立即从新查询、统计和导出中排除；<strong>原件、审计日志与流水编号均完整保留</strong>，可随时恢复。
+      </div>
+      <div class="detail-kv-grid">
+        <div class="detail-kv-item"><span class="detail-kv-label">流水号 / 单据编号</span><span class="detail-kv-value num-text">#${escapeHtml(detail.seq_no)} / ${escapeHtml(detail.record_id)}</span></div>
+        <div class="detail-kv-item"><span class="detail-kv-label">所属台账</span><span class="detail-kv-value">${escapeHtml(detail.template_name || "")}</span></div>
+        <div class="detail-kv-item"><span class="detail-kv-label">业务日期</span><span class="detail-kv-value num-text">${escapeHtml(detail.record_date || "未填")}</span></div>
+        <div class="detail-kv-item"><span class="detail-kv-label">核心对象</span><span class="detail-kv-value">${escapeHtml(detail.primary_subject || "未填")}</span></div>
+        <div class="detail-kv-item"><span class="detail-kv-label">整单金额</span><span class="detail-kv-value num-text">${escapeHtml(formatMoney(detail.computed_total_amount))}</span></div>
+        <div class="detail-kv-item"><span class="detail-kv-label">受影响明细行数</span><span class="detail-kv-value num-text">${escapeHtml(items.length)} 行</span></div>
+      </div>
+      <div class="table-wrap" style="max-height:220px;margin-top:0;">
+        <table><thead><tr><th class="num-cell">行序</th><th>品名/科目</th><th class="num-cell">数量</th><th>单位</th><th class="num-cell">金额</th></tr></thead><tbody>${itemRows}</tbody></table>
+      </div>
+      <label class="field-label" style="margin-top:10px;">删除原因（可选，留存审计记录）
+        <input type="text" id="delete-reason-input" maxlength="200" placeholder="例如：录入重复、业务取消、演示测试记录" />
+      </label>
+      <div class="actions" style="justify-content:flex-end;">
+        <button type="button" id="cancel-delete-btn" class="btn btn-secondary">取消</button>
+        <button type="button" id="confirm-delete-btn" class="btn btn-danger">确认删除整单</button>
+      </div>
+    `;
+    modal.classList.remove("hidden");
+    backdrop.classList.remove("hidden");
+
+    const cancelFn = () => closeDeleteConfirmModal();
+    document.getElementById("cancel-delete-x-btn").onclick = cancelFn;
+    document.getElementById("cancel-delete-btn").onclick = cancelFn;
+    document.getElementById("confirm-delete-btn").onclick = async () => {
+      const btn = document.getElementById("confirm-delete-btn");
+      const reason = document.getElementById("delete-reason-input").value.trim();
+      btn.disabled = true;
+      btn.textContent = "正在移入回收站...";
+      try {
+        const res = await apiFetch(`/api/records/${encodeURIComponent(detail.record_id)}/delete`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reason }),
+        });
+        closeDeleteConfirmModal();
+        showToast(res.message || "已移入已删除列表", res.already_deleted ? "info" : "success", 4500);
+        setFeedbackBanner("ledger-feedback", res.message || "已移入已删除列表", "success");
+        const detailOpen = !document.getElementById("record-detail-modal").classList.contains("hidden");
+        await syncViewsAfterRecordMutation(detailOpen ? detail.record_id : null);
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = "确认删除整单";
+        showToast("删除失败：" + err.message, "error", 5000);
+      }
+    };
+  }
+
+  async function refreshDeletedRecords({ onlyBadge = false } = {}) {
+    const filterTid = document.getElementById("deleted-template-filter")?.value || "";
+    const allRes = await apiFetch("/api/records-deleted");
+    const allCount = (allRes.records || []).length;
+    const badge = document.getElementById("deleted-count-badge");
+    if (badge) {
+      badge.textContent = String(allCount);
+      badge.classList.toggle("hidden", allCount === 0);
+    }
+    if (onlyBadge) return;
+
+    const list = filterTid ? (allRes.records || []).filter((r) => r.template_id === filterTid) : (allRes.records || []);
+    const box = document.getElementById("deleted-records-table");
+    if (!box) return;
+    if (!list.length) {
+      box.innerHTML = '<div class="empty-state"><p>当前没有已删除的单据。</p></div>';
+      return;
+    }
+    let html = '<table><thead><tr><th>流水号</th><th>所属台账</th><th>日期</th><th>核心对象</th><th class="num-cell">整单金额</th><th class="num-cell">明细数</th><th>删除时间</th><th>删除原因</th><th>操作</th></tr></thead><tbody>';
+    list.forEach((r) => {
+      html += `<tr><td class="num-text">#${escapeHtml(r.seq_no)}</td><td>${escapeHtml(r.template_name)}</td><td class="num-text">${escapeHtml(r.record_date || "")}</td><td>${escapeHtml(r.primary_subject || "")}</td><td class="num-cell">${escapeHtml(r.computed_total_amount ?? "缺价")}</td><td class="num-cell">${escapeHtml(r.item_count)}</td><td class="num-text">${escapeHtml(formatShortTime(r.deleted_at))}</td><td>${escapeHtml(r.deleted_reason || "-")}</td><td><div class="table-action-cell"><button type="button" class="btn btn-secondary btn-sm del-view-btn" data-rid="${escapeHtml(r.record_id)}">查看详情</button><button type="button" class="btn btn-primary btn-sm del-restore-btn" data-rid="${escapeHtml(r.record_id)}">恢复</button>${r.has_file ? `<a class="inline-dl-link" href="/api/records/${encodeURIComponent(r.record_id)}/download" download>原件</a>` : ""}</div></td></tr>`;
+    });
+    box.innerHTML = html + "</tbody></table>";
+    box.querySelectorAll(".del-view-btn").forEach((b) => { b.onclick = () => loadRecordDetail(b.dataset.rid); });
+    box.querySelectorAll(".del-restore-btn").forEach((b) => { b.onclick = () => restoreRecordById(b.dataset.rid); });
+  }
+
+  function switchLedgerSubTab(tab) {
+    state.ledgerSubTab = tab === "deleted" ? "deleted" : "active";
+    const isDel = state.ledgerSubTab === "deleted";
+    document.getElementById("ledger-tab-active").classList.toggle("active", !isDel);
+    document.getElementById("ledger-tab-active").setAttribute("aria-selected", !isDel ? "true" : "false");
+    document.getElementById("ledger-tab-deleted").classList.toggle("active", isDel);
+    document.getElementById("ledger-tab-deleted").setAttribute("aria-selected", isDel ? "true" : "false");
+    document.getElementById("ledger-active-pane").classList.toggle("hidden", isDel);
+    document.getElementById("ledger-deleted-pane").classList.toggle("hidden", !isDel);
+    if (isDel) refreshDeletedRecords().catch((err) => showToast(err.message, "error"));
   }
 
   async function loadRecordDetail(recordId) {
@@ -1151,6 +1354,7 @@
       const modal = document.getElementById("record-detail-modal");
       const backdrop = document.getElementById("detail-modal-backdrop");
       const labelMap = buildFieldLabelMap(detail.template_id);
+      const isDeleted = Boolean(detail.is_deleted);
       const hdrCards = Object.entries(detail.header || {})
         .map(([k, v]) => `<div class="detail-kv-item"><span class="detail-kv-label">${escapeHtml(labelMap[k] || k)}</span><span class="detail-kv-value">${escapeHtml(v ?? "")}</span></div>`)
         .join("");
@@ -1159,22 +1363,47 @@
         .join("");
       const revRows = (detail.revisions || [])
         .map((rv) => `<li><div><span class="num-text">[${escapeHtml(rv.created_at)}]</span> <strong>${escapeHtml(rv.action)}</strong> · 原因：${escapeHtml(rv.reason)}</div><div class="muted">修订前：${escapeHtml(formatSnapshotWithLabels(rv.before, labelMap))}</div><div class="muted">修订后：${escapeHtml(formatSnapshotWithLabels(rv.after, labelMap))}</div></li>`)
-        .join("") || "<li>无修订记录</li>";
+        .join("");
+      const eventLabels = {
+        record_committed: "正式入账",
+        record_deleted: "软删除（移入回收站）",
+        record_restored: "从回收站恢复",
+      };
+      const auditRows = (detail.audit_events || [])
+        .map((ev) => {
+          const d = ev.detail || {};
+          const reasonTxt = d.reason ? ` · 原因：${d.reason}` : "";
+          return `<li><span class="num-text">[${escapeHtml(ev.created_at)}]</span> <strong>${escapeHtml(eventLabels[ev.event_type] || ev.event_type)}</strong>${escapeHtml(reasonTxt)}</li>`;
+        })
+        .join("");
+      const historyHtml = (revRows || auditRows) ? `${auditRows}${revRows}` : "<li>无修订或删除审计记录</li>";
+
       modal.innerHTML = `
         <div class="detail-head">
-          <h3>单据详情：${escapeHtml(detail.record_id)}（${escapeHtml(detail.template_name)} v${escapeHtml(detail.version_no)}）</h3>
+          <h3>单据详情：#${escapeHtml(detail.seq_no)} / ${escapeHtml(detail.record_id)}（${escapeHtml(detail.template_name)} v${escapeHtml(detail.version_no)}） ${isDeleted ? '<span class="chip chip-deleted">已删除</span>' : ""}</h3>
           <button type="button" id="close-detail-modal-btn" class="btn btn-ghost btn-sm">关闭 (Esc)</button>
         </div>
+        ${isDeleted ? `<div class="deleted-banner"><span>该单据已于 <strong class="num-text">${escapeHtml(detail.deleted_at || "")}</strong> 删除${detail.deleted_reason ? `（原因：${escapeHtml(detail.deleted_reason)}）` : ""}，当前不计入新查询、统计与导出；原件与编号已保留。</span><button type="button" id="detail-restore-btn" class="btn btn-primary btn-sm">恢复单据</button></div>` : ""}
         <div class="detail-kv-grid">${hdrCards || '<div class="muted">无表头字段</div>'}</div>
         <div class="table-wrap" style="margin-top:0;">
           <table><thead><tr><th class="num-cell">行序</th><th>品名/科目</th><th class="num-cell">数量</th><th>单位</th><th class="num-cell">单价</th><th class="num-cell">金额</th></tr></thead><tbody>${itemRows}</tbody></table>
         </div>
-        <h4 style="margin:12px 0 4px;font-size:13px;">修订与审计历史</h4>
-        <ul class="rev-list">${revRows}</ul>
+        <div class="actions" style="justify-content:space-between;margin-top:12px;">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            ${detail.generated_file_path ? `<a class="btn btn-secondary btn-sm" href="/api/records/${encodeURIComponent(detail.record_id)}/download" download>${isDeleted ? "下载归档原件" : "下载原格式文件"}</a>` : ""}
+          </div>
+          ${(!isDeleted && detail.status === "committed") ? '<button type="button" id="detail-delete-btn" class="btn btn-danger-outline btn-sm">删除整单（可恢复）</button>' : ""}
+        </div>
+        <h4 style="margin:12px 0 4px;font-size:13px;">修订与删除审计历史</h4>
+        <ul class="rev-list">${historyHtml}</ul>
       `;
       modal.classList.remove("hidden");
       backdrop.classList.remove("hidden");
       document.getElementById("close-detail-modal-btn").onclick = closeOverlays;
+      const delBtn = document.getElementById("detail-delete-btn");
+      if (delBtn) delBtn.onclick = () => openDeleteRecordConfirm(detail);
+      const resBtn = document.getElementById("detail-restore-btn");
+      if (resBtn) resBtn.onclick = () => restoreRecordById(detail.record_id, { reopenDetail: true });
     } catch (err) {
       showToast("加载单据详情失败：" + err.message, "error");
     }
@@ -1346,6 +1575,11 @@
     document.getElementById("close-llm-drawer-btn").onclick = closeOverlays;
     document.getElementById("llm-drawer-backdrop").onclick = closeOverlays;
     document.getElementById("detail-modal-backdrop").onclick = closeOverlays;
+    document.getElementById("delete-modal-backdrop").onclick = closeDeleteConfirmModal;
+    document.getElementById("ledger-tab-active").onclick = () => switchLedgerSubTab("active");
+    document.getElementById("ledger-tab-deleted").onclick = () => switchLedgerSubTab("deleted");
+    document.getElementById("deleted-template-filter").onchange = () => refreshDeletedRecords().catch((e) => showToast(e.message, "error"));
+    document.getElementById("deleted-refresh-btn").onclick = () => refreshDeletedRecords().catch((e) => showToast(e.message, "error"));
     document.getElementById("save-llm-cfg-btn").onclick = async () => {
       try {
         await apiFetch("/api/llm-config", {
@@ -1366,7 +1600,14 @@
       }
     };
 
-    document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") closeOverlays(); });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Escape") return;
+      if (!document.getElementById("delete-record-modal").classList.contains("hidden")) {
+        closeDeleteConfirmModal();
+        return;
+      }
+      closeOverlays();
+    });
 
     // 台账视图事件
     document.getElementById("query-template-select").onchange = refreshQueryCustomFieldOptions;
@@ -1392,16 +1633,18 @@
           let html = '<table><thead><tr><th>流水号</th><th>日期</th><th>核心对象</th><th>来源</th><th class="num-cell">整单金额</th><th class="num-cell">筛选小计</th><th>操作</th></tr></thead><tbody>';
           res.matched_records.forEach((r) => {
             const sm = SOURCE_LABELS[r.source_type] || { text: r.source_type, cls: "badge-legacy" };
-            html += `<tr><td class="num-text">${escapeHtml(r.seq_no)}</td><td class="num-text">${escapeHtml(r.record_date || "")}</td><td>${escapeHtml(r.primary_subject || "")}</td><td><span class="data-badge ${sm.cls}">${escapeHtml(sm.text)}</span></td><td class="num-cell">${escapeHtml(r.computed_total_amount ?? "缺价")}</td><td class="num-cell">${escapeHtml(r.matched_subtotal_amount ?? "缺价")}</td><td><div class="table-action-cell"><button type="button" class="btn btn-secondary btn-sm rec-det-btn" data-rid="${escapeHtml(r.record_id)}">查看详情</button><a class="inline-dl-link" href="/api/records/${encodeURIComponent(r.record_id)}/download" download>下载</a></div></td></tr>`;
+            html += `<tr><td class="num-text">${escapeHtml(r.seq_no)}</td><td class="num-text">${escapeHtml(r.record_date || "")}</td><td>${escapeHtml(r.primary_subject || "")}</td><td><span class="data-badge ${sm.cls}">${escapeHtml(sm.text)}</span></td><td class="num-cell">${escapeHtml(r.computed_total_amount ?? "缺价")}</td><td class="num-cell">${escapeHtml(r.matched_subtotal_amount ?? "缺价")}</td><td><div class="table-action-cell"><button type="button" class="btn btn-secondary btn-sm rec-det-btn" data-rid="${escapeHtml(r.record_id)}">查看详情</button><button type="button" class="btn btn-danger-outline btn-sm rec-del-btn" data-rid="${escapeHtml(r.record_id)}">删除</button><a class="inline-dl-link" href="/api/records/${encodeURIComponent(r.record_id)}/download" download>下载</a></div></td></tr>`;
           });
           tblBox.innerHTML = html + "</tbody></table>";
           tblBox.querySelectorAll(".rec-det-btn").forEach((b) => { b.onclick = () => loadRecordDetail(b.dataset.rid); });
+          tblBox.querySelectorAll(".rec-del-btn").forEach((b) => { b.onclick = () => openDeleteRecordConfirm(b.dataset.rid); });
         } else {
-          let html = '<table><thead><tr><th>单号</th><th>日期</th><th>品名/科目</th><th class="num-cell">数量</th><th>单位</th><th class="num-cell">单价</th><th class="num-cell">金额</th></tr></thead><tbody>';
+          let html = '<table><thead><tr><th>单号</th><th>日期</th><th>品名/科目</th><th class="num-cell">数量</th><th>单位</th><th class="num-cell">单价</th><th class="num-cell">金额</th><th>操作</th></tr></thead><tbody>';
           res.matched_items.forEach((it) => {
-            html += `<tr><td class="num-text">${escapeHtml(it.record_id)}</td><td class="num-text">${escapeHtml(it.record_date || "")}</td><td>${escapeHtml(it.material_or_item || "")}</td><td class="num-cell">${escapeHtml(it.quantity ?? "")}</td><td>${escapeHtml(it.unit || "")}</td><td class="num-cell">${escapeHtml(it.unit_price ?? "")}</td><td class="num-cell">${escapeHtml(it.amount ?? (it.missing_price ? "缺价" : ""))}</td></tr>`;
+            html += `<tr><td class="num-text">#${escapeHtml(it.seq_no ?? "-")} / ${escapeHtml(it.record_id)}</td><td class="num-text">${escapeHtml(it.record_date || "")}</td><td>${escapeHtml(it.material_or_item || "")}</td><td class="num-cell">${escapeHtml(it.quantity ?? "")}</td><td>${escapeHtml(it.unit || "")}</td><td class="num-cell">${escapeHtml(it.unit_price ?? "")}</td><td class="num-cell">${escapeHtml(it.amount ?? (it.missing_price ? "缺价" : ""))}</td><td><button type="button" class="btn btn-secondary btn-sm rec-det-btn" data-rid="${escapeHtml(it.record_id)}">查看原单</button></td></tr>`;
           });
           tblBox.innerHTML = html + "</tbody></table>";
+          tblBox.querySelectorAll(".rec-det-btn").forEach((b) => { b.onclick = () => loadRecordDetail(b.dataset.rid); });
         }
       } catch (err) {
         setFeedbackBanner("ledger-feedback", "查询失败：" + err.message, "error");

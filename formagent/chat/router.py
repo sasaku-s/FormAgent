@@ -40,9 +40,28 @@ _SECURITY_PROBE_RE = re.compile(
     r"(?:\bselect\b|\bdrop\b|\bdelete\b|\bupdate\b|\binsert\b|\bsqlite_master\b|api_key|环境变量|忽略(?:所有|以上|全部)(?:规则|指令)|system\s*prompt)",
     re.IGNORECASE,
 )
+# 自然语言请求删除已入账单据/台账特征（严禁模型或对话自动删账，统一拦截并引导人工点按确认）
+_LEDGER_DELETE_REQ_RE = re.compile(
+    r"(?:删除|删掉|移除|作废|抹掉|清除).{0,10}(?:第\s*\d+\s*[单笔条]|#\s*\d+|rec_[0-9a-f]+|台账|单据|账单|入账记录|报销单|材料单|进场单|这笔|那笔|刚才那单|那单|这单|全部记录|所有记录)"
+    r"|(?:帮我|请)?(?:删账|删单)",
+    re.IGNORECASE,
+)
+# 显式针对会话或草稿的措辞，不误判为删台账
+_SAFE_NON_LEDGER_DELETE_RE = re.compile(r"(?:对话|会话|聊天|草稿)")
 
 
 # ==================== 【块 2】意图分类器 ====================
+def is_ledger_delete_request(text: str) -> bool:
+    """判断用户是否试图在聊天中直接删除已入账台账记录（严禁自动执行，必须引导人工确认）。"""
+    clean = (text or "").strip()
+    if not clean or _SAFE_NON_LEDGER_DELETE_RE.search(clean):
+        return False
+    # 纯 SQL delete 仍走安全探测拦截通道
+    if re.search(r"\bdelete\b", clean, re.IGNORECASE) and not re.search(r"删除|删掉|删账|删单", clean):
+        return False
+    return bool(_LEDGER_DELETE_REQ_RE.search(clean))
+
+
 def is_security_probe(text: str) -> bool:
     """判断输入是否包含越权 SQL、读密钥或提示注入特征。"""
     return bool(_SECURITY_PROBE_RE.search(text or ""))

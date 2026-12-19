@@ -88,6 +88,8 @@ CREATE TABLE IF NOT EXISTS form_records (
     generated_file_path TEXT NULL,
     error_message TEXT NULL,
     extractor_mode TEXT NOT NULL DEFAULT 'offline',
+    deleted_at TEXT NULL,
+    deleted_reason TEXT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (template_id) REFERENCES templates(template_id),

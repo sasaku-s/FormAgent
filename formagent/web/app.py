@@ -58,6 +58,8 @@ from formagent.schemas import (  # Pydantic 契约
     IntegrationDraftRequest,
     LegacyCommitRequest,
     QuerySpec,
+    RecordDeleteRequest,
+    RecordRestoreRequest,
     TemplateSpec,
     TemplateVersionSaveRequest,
 )
@@ -416,6 +418,17 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
                 extractor_mode=req.extractor_mode,
             )
             if prep["action"] == "replay":
+                if prep.get("is_deleted"):
+                    return CommitRecordResponse(
+                        record_id=prep["record_id"],
+                        seq_no=prep["seq_no"],
+                        status="committed",
+                        replayed=True,
+                        generated_file_path=prep["generated_file_path"],
+                        computed_total_amount=prep["computed_total_amount"],
+                        missing_price_count=prep["missing_price_count"],
+                        message=f"检测到重复提交（原单 #{prep['seq_no']} 已在台账中删除并保留编号与原件），未新增重复记录；如需恢复请前往台账「已删除」列表。",
+                    )
                 return CommitRecordResponse(
                     record_id=prep["record_id"],
                     seq_no=prep["seq_no"],
@@ -495,7 +508,36 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         if not detail.get("generated_file_path"):
             raise HTTPException(status_code=404, detail="该单据暂无关联的可下载文件。")
         file_path = _ensure_under_dir(Path(detail["generated_file_path"]), s.data_dir)
-        return FileResponse(path=str(file_path), filename=file_path.name, content_disposition_type="attachment")
+        headers = {"X-FormAgent-Record-Status": "deleted"} if detail.get("is_deleted") else None
+        return FileResponse(path=str(file_path), filename=file_path.name, content_disposition_type="attachment", headers=headers)
+
+    @app.post("/api/records/{record_id}/delete")
+    def api_delete_record(record_id: str, req: RecordDeleteRequest) -> dict[str, Any]:
+        """单笔整单可恢复删除（保留原件、审计与编号；重复调用安全幂等）。"""
+        repo: FormRepository = state["repo"]
+        try:
+            return repo.soft_delete_record(record_id, reason=req.reason)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/records/{record_id}/restore")
+    def api_restore_record(record_id: str, req: RecordRestoreRequest) -> dict[str, Any]:
+        """恢复已软删除的单据，恢复后立即准确计入一次查询、统计与导出。"""
+        repo: FormRepository = state["repo"]
+        try:
+            return repo.restore_record(record_id, reason=req.reason)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/records-deleted")
+    def api_list_deleted_records(template_id: str | None = Query(default=None)) -> dict[str, Any]:
+        """列出已软删除（回收站）台账单据清单，可选按模板筛选。"""
+        repo: FormRepository = state["repo"]
+        return {"records": repo.list_deleted_records(template_id=template_id)}
 
     @app.get("/api/exports/continuous/{template_id}")
     def api_export_continuous(template_id: str) -> FileResponse:

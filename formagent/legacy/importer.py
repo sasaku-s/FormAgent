@@ -285,6 +285,7 @@ class LegacyImporter:
                 FROM form_line_items li
                 JOIN form_records r ON r.record_id = li.record_id
                 WHERE r.template_id = ? AND r.status = 'committed'
+                  AND r.deleted_at IS NULL
                   AND r.source_sheet = ?
                 """,
                 (template_id, target_sheet),
@@ -601,6 +602,9 @@ class LegacyImporter:
                 ).fetchone()
                 if not target_rec:
                     continue
+                if target_rec["deleted_at"]:
+                    # 已软删除单据禁止被旧表冲突修订静默覆写，须先在回收站恢复
+                    raise ValueError(f"目标单据 {dec.target_record_id} 已删除，请先恢复后再执行冲突修订。")
                 old_items = conn.execute(
                     "SELECT row_json FROM form_line_items WHERE record_id = ?",
                     (dec.target_record_id,),

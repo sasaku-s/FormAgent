@@ -120,8 +120,8 @@ class QueryEngine:
         # 记录本次查询时的缓存版本号，保证读取到最新已确认数据
         observed_epoch = self.repo.db.cache_epoch
 
-        # 1. 构建参数化 WHERE 子句（强制只查 status = 'committed' 正式记录）
-        where_clauses: list[str] = ["r.template_id = ?", "r.status = 'committed'"]
+        # 1. 构建参数化 WHERE 子句（强制只查 status = 'committed' 且未软删除的正式记录）
+        where_clauses: list[str] = ["r.template_id = ?", "r.status = 'committed'", "r.deleted_at IS NULL"]
         params: list[Any] = [spec_req.template_id]
 
         # 按需追加指定版本、业务日期区间、来源类型与关键词模糊匹配条件
@@ -471,6 +471,7 @@ class QueryEngine:
         where_parts = [
             "r.template_id = ?",
             "r.status = 'committed'",
+            "r.deleted_at IS NULL",
             "fv.scope = ?",
             "fv.field_key = ?",
             "fv.value_text IS NOT NULL",

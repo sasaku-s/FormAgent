@@ -20,6 +20,7 @@ from formagent.chat.nl_query import execute_nl_query  # 受限自然语言查账
 from formagent.chat.router import (  # 意图分类与动态选表
     classify_intent,
     extract_switch_template_hint,
+    is_ledger_delete_request,
     route_template,
 )
 from formagent.config import Settings  # 运行配置
@@ -243,6 +244,17 @@ class ChatService:
         )
         pending_route = session.get("pending_route")
         has_pending_route = bool(pending_route)
+
+        # 0. 安全铁律：严禁通过聊天或大模型自动删除已入账台账单据（引导人工二次确认）
+        if clean_text and is_ledger_delete_request(clean_text):
+            self.repo.append_chat_message(
+                session_id,
+                "assistant",
+                "text",
+                "出于台账安全考虑，对话与模型禁止自动删除已入账单据。请前往左侧「台账与续记」点击目标单据的「删除」，或在查账卡片点击「查看原单」后在详情弹窗中核对明细并人工确认删除（删除可恢复，原件与编号均保留）。",
+                {"blocked_auto_delete": True},
+            )
+            return self.get_session_detail(session_id)
 
         # 1. 处理查账澄清卡片回调
         if clarify_action in ("query_template", "query_person", "query_category"):
@@ -710,8 +722,18 @@ class ChatService:
                     rid = pl["committed_record_id"]
                     detail = self.repo.get_record_detail(rid)
                     if detail:
+                        if detail.get("is_deleted"):
+                            return {
+                                "replayed": True,
+                                "is_deleted": True,
+                                "record_id": rid,
+                                "seq_no": detail["seq_no"],
+                                "message": f"该草稿对应的单据 #{detail['seq_no']} 已在台账中删除（原件与编号已保留），禁止通过旧草稿卡绕过重复提交；如需恢复请前往台账「已删除」列表。",
+                                "session": self.get_session_detail(session_id),
+                            }
                         return {
                             "replayed": True,
+                            "is_deleted": False,
                             "record_id": rid,
                             "seq_no": detail["seq_no"],
                             "message": "该草稿已确认入账，已锁定防止重复提交。",
@@ -796,13 +818,31 @@ class ChatService:
         return self.get_session_detail(session_id)
 
     def get_session_detail(self, session_id: str) -> dict[str, Any]:
-        """返回会话元信息、全量持久化消息与活跃草稿状态。"""
+        """返回会话元信息、全量持久化消息、活跃草稿状态及引用单据实时状态映射。"""
         session = self.repo.get_chat_session(session_id)
         if not session:
             raise ValueError("未找到指定对话会话。")
         messages = self.repo.list_chat_messages(session_id)
+        # 收集会话内所有卡片引用的 record_id，附带最新删除/恢复状态供前端实时标注
+        ref_ids: list[str] = []
+        for m in messages:
+            pl = m.get("payload") or {}
+            ctype = m.get("card_type")
+            if ctype == "draft" and pl.get("committed_record_id"):
+                ref_ids.append(str(pl["committed_record_id"]))
+            elif ctype == "commit_receipt" and pl.get("record_id"):
+                ref_ids.append(str(pl["record_id"]))
+            elif ctype == "query_result":
+                for rec in pl.get("matched_records") or []:
+                    if rec.get("record_id"):
+                        ref_ids.append(str(rec["record_id"]))
+                for it in pl.get("matched_items") or []:
+                    if it.get("record_id"):
+                        ref_ids.append(str(it["record_id"]))
+        record_statuses = self.repo.get_record_statuses(ref_ids)
         return {
             "session": session,
             "messages": messages,
             "active_draft_label": self._get_active_draft_label(session),
+            "record_statuses": record_statuses,
         }

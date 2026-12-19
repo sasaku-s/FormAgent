@@ -973,6 +973,92 @@ textarea:disabled {
 .btn-success:hover { background: #047857; }
 .btn-success-outline { background: var(--ok-bg); color: #065f46; border-color: var(--ok-border); }
 .btn-danger-sm { background: var(--danger); color: #fff; border-color: var(--danger); padding: 3px 9px; min-height: 26px; font-size: 11px; }
+.btn-danger { background: var(--danger); color: #fff; border-color: var(--danger); }
+.btn-danger:hover:not(:disabled) { background: #b91c1c; }
+.btn-danger-outline { background: #fff; color: var(--danger); border-color: var(--danger-border); }
+.btn-danger-outline:hover:not(:disabled) { background: var(--danger-bg); }
+
+/* 台账「已确认 / 已删除（回收站）」子标签 */
+.ledger-subtabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  background: var(--sidebar-bg);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  flex-shrink: 0;
+}
+.ledger-subtab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  font-family: inherit;
+  padding: 6px 12px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ledger-subtab.active {
+  background: #fff;
+  color: var(--primary);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+.subtab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--danger-bg);
+  color: var(--danger);
+  border: 1px solid var(--danger-border);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 已删除单据实时标注样式 */
+.chip-deleted {
+  background: var(--danger-bg);
+  color: #b91c1c;
+  border: 1px solid var(--danger-border);
+}
+.card-record-deleted {
+  background: #fefafa !important;
+  border-color: var(--danger-border) !important;
+  border-style: dashed !important;
+}
+.deleted-row-muted td {
+  color: #9ca3af;
+  text-decoration: line-through;
+}
+.deleted-row-muted td.no-strike {
+  text-decoration: none;
+}
+.deleted-banner {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+  color: #991b1b;
+  font-size: 13px;
+  line-height: 1.5;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.delete-backdrop { z-index: 88; }
+.delete-confirm-modal { z-index: 90; width: min(680px, calc(100vw - 24px)); border-color: var(--danger-border); }
 
 /* 表格 */
 .preview-scroll,

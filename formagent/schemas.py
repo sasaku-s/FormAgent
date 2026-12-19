@@ -490,3 +490,18 @@ class ChatDraftCommitRequest(BaseModel):
     # 可选幂等键（未传时复用会话绑定键）
     idempotency_key: str | None = None
     extractor_mode: Literal["offline", "llm"] = "offline"
+
+
+# ==================== 【块 7】单据整单可恢复删除与恢复契约 ====================
+class RecordDeleteRequest(BaseModel):
+    """台账单据整单可恢复删除请求（保留原件、审计与编号，绝不物理抹除）。"""
+
+    # 可选删除原因（便于审计与回收站追溯）
+    reason: str = Field(default="", max_length=200)
+
+
+class RecordRestoreRequest(BaseModel):
+    """从已删除列表恢复单据请求（恢复后重新计入查询、统计与导出）。"""
+
+    # 可选恢复原因说明
+    reason: str = Field(default="", max_length=200)
