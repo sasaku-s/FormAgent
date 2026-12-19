@@ -82,6 +82,17 @@ class ChatService:
         http_pool: HttpClientPool,
         commit_fn: Callable[[CommitRecordRequest], CommitRecordResponse],
     ) -> None:
+        """
+        初始化统一对话编排服务并绑定共享依赖。
+
+        参数：
+            settings: 运行期配置对象。
+            repo: 会话与权威台账仓储。
+            query_engine: 统一只读查账引擎。
+            integration: 脱敏模板元信息门面。
+            http_pool: 共享 HTTP 连接池。
+            commit_fn: 复用的两阶段防撕裂入账提交回调。
+        """
         self.settings = settings
         self.repo = repo
         self.query_engine = query_engine
@@ -369,6 +380,44 @@ class ChatService:
             return self.get_session_detail(session_id)
 
         # 4. 填单 / 补充草稿流程
+        if has_pending_route and not has_active_draft:
+            # 选表澄清后若用户直接手打模板名/关键词（如「混合单位安全版」「用Word含表尾」），保留原句建草稿
+            cand_ids = [c.get("template_id") for c in (pending_route.get("candidates") or []) if c.get("template_id")]
+            cand_ledgers = [l for l in ledgers if l["template_id"] in cand_ids] or ledgers
+            matched_cand = self._match_pending_route_reply(clean_text, cand_ledgers)
+            if matched_cand is not None:
+                tpl_info = self.repo.get_template_version(matched_cand["template_id"])
+                if tpl_info:
+                    orig_text = str(pending_route.get("source_text") or "").strip()
+                    ext_res = (
+                        self._run_extract(tpl_info, orig_text, None, mode)
+                        if orig_text
+                        else ExtractResponse(
+                            extractor_mode=mode,
+                            draft=DraftPayload(template_id=tpl_info["template_id"], version_id=tpl_info["version_id"]),
+                        )
+                    )
+                    idem_key = _new_idem_key()
+                    card_payload = self._build_draft_card_payload(
+                        tpl_info, ext_res, idem_key, orig_text, route_reason=f"已按回复选择「{tpl_info['name']}」并保留原句提取"
+                    )
+                    msg = self.repo.append_chat_message(
+                        session_id,
+                        "assistant",
+                        "draft",
+                        f"已选用「{tpl_info['name']}」并保留原句生成待确认草稿，请核对后点击确认入账。",
+                        {**card_payload, "_source_text": orig_text},
+                    )
+                    self.repo.update_chat_session_state(
+                        session_id,
+                        active_draft={**card_payload["draft"], "_draft_message_id": msg["message_id"], "_source_text": orig_text},
+                        active_idempotency_key=idem_key,
+                        active_draft_status="clarifying" if ext_res.follow_up_questions else "editing",
+                        pending_route=None,
+                        last_template_id=tpl_info["template_id"],
+                    )
+                    return self.get_session_detail(session_id)
+
         if has_active_draft:
             cur_raw = dict(session["active_draft"])
             cur_raw.pop("_draft_message_id", None)
@@ -459,6 +508,38 @@ class ChatService:
             last_template_id=tpl_info["template_id"],
         )
         return self.get_session_detail(session_id)
+
+    def _match_pending_route_reply(self, reply_text: str, cand_ledgers: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """
+        将用户在选表澄清后的短文字回复与候选模板匹配，命中唯一候选时返回该模板元信息。
+        """
+        clean = (reply_text or "").strip()
+        if not clean or len(clean) > 40:
+            return None
+        low = clean.lower()
+        # 1. 优先按格式特征/模板核心子串匹配
+        hits: list[dict[str, Any]] = []
+        for l in cand_ledgers:
+            name = str(l.get("name") or "")
+            name_low = name.lower()
+            aliases = [str(a).lower() for a in (l.get("aliases") or [])]
+            if clean in name or any(clean in a or (len(a) >= 2 and a in low) for a in aliases):
+                hits.append(l)
+                continue
+            if ("word" in low or "docx" in low or "表尾" in clean) and ("word" in name_low or "表尾" in name):
+                hits.append(l)
+                continue
+            if ("excel" in low or "xlsx" in low or "安全版" in clean) and ("word" not in name_low and "excel" not in low or "安全版" in name):
+                if ("安全版" in clean and "安全版" in name) or ("excel" in low and "word" not in name_low):
+                    hits.append(l)
+                    continue
+        if len(hits) == 1:
+            return hits[0]
+        # 2. 回退使用路由器在候选池内做一次窄范围打分（仅在唯一 select 时采纳）
+        route = route_template(clean, cand_ledgers, settings=self.settings, http_pool=self.http_pool, mode="offline")
+        if route["action"] == "select" and route.get("selected_template_id"):
+            return next((l for l in cand_ledgers if l["template_id"] == route["selected_template_id"]), None)
+        return None
 
     def _lock_previous_draft_cards(
         self,
@@ -619,11 +700,14 @@ class ChatService:
         if not session:
             raise ValueError("未找到指定对话会话。")
 
-        # 若客户端点的是已锁定的历史草稿卡，直接返回既有回执防重复提交
+        # 若客户端点的是已锁定或已失效的历史草稿卡，严格拦截防绕过提交
         if draft_message_id:
             for m in self.repo.list_chat_messages(session_id):
-                if m["message_id"] == draft_message_id and (m["payload"] or {}).get("committed_record_id"):
-                    rid = m["payload"]["committed_record_id"]
+                if m["message_id"] != draft_message_id:
+                    continue
+                pl = m["payload"] or {}
+                if pl.get("committed_record_id"):
+                    rid = pl["committed_record_id"]
                     detail = self.repo.get_record_detail(rid)
                     if detail:
                         return {
@@ -633,6 +717,8 @@ class ChatService:
                             "message": "该草稿已确认入账，已锁定防止重复提交。",
                             "session": self.get_session_detail(session_id),
                         }
+                if pl.get("locked"):
+                    raise ValueError("该历史草稿卡已失效或已切换，请操作下方最新草稿。")
 
         raw_active = session.get("active_draft")
         if draft_override is None and not raw_active:

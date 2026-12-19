@@ -644,59 +644,99 @@
       card.appendChild(swRow);
     }
 
-    // 预警提示区
-    if (pl.mixed_unit_warning) {
-      const w = document.createElement("div");
-      w.className = "conflict-box";
-      w.innerHTML = `<strong>混合单位误加公式预警：</strong>${escapeHtml(pl.mixed_unit_warning)}`;
-      card.appendChild(w);
-    }
-    if (pl.unmapped_hints && pl.unmapped_hints.length) {
-      const u = document.createElement("div");
-      u.className = "alert-box";
-      u.innerHTML = "<strong>未映射字段提示：</strong><ul>" + pl.unmapped_hints.map((h) => `<li>${escapeHtml(h)}</li>`).join("") + "</ul>";
-      card.appendChild(u);
-    }
-    if (pl.follow_up_questions && pl.follow_up_questions.length && !locked) {
-      const q = document.createElement("div");
-      q.className = "question-box";
-      q.innerHTML = "<strong>待补全确认：</strong><ul>" + pl.follow_up_questions.map((it) => `<li>${escapeHtml(it.question)}</li>`).join("") + "</ul>";
-      card.appendChild(q);
-    }
-    if (pl.conflicts && pl.conflicts.length) {
-      const c = document.createElement("div");
-      c.className = "conflict-box";
-      c.innerHTML = "<strong>手改锁保护提示：</strong><ul>" + pl.conflicts.map((it) => `<li>${escapeHtml(it.message)}</li>`).join("") + "</ul>";
-      card.appendChild(c);
-    }
+    // 预警提示区容器（原地更新，避免改一格重绘整张卡片导致 Tab 失焦）
+    const warnContainer = document.createElement("div");
+    card.appendChild(warnContainer);
+
+    const renderWarningsInPlace = () => {
+      warnContainer.innerHTML = "";
+      if (pl.mixed_unit_warning) {
+        const w = document.createElement("div");
+        w.className = "conflict-box";
+        w.innerHTML = `<strong>混合单位误加公式预警：</strong>${escapeHtml(pl.mixed_unit_warning)}`;
+        warnContainer.appendChild(w);
+      }
+      if (pl.unmapped_hints && pl.unmapped_hints.length) {
+        const u = document.createElement("div");
+        u.className = "alert-box";
+        u.innerHTML = "<strong>未映射字段提示：</strong><ul>" + pl.unmapped_hints.map((h) => `<li>${escapeHtml(h)}</li>`).join("") + "</ul>";
+        warnContainer.appendChild(u);
+      }
+      if (pl.follow_up_questions && pl.follow_up_questions.length && !locked && !pl.locked) {
+        const q = document.createElement("div");
+        q.className = "question-box";
+        q.innerHTML = "<strong>待补全确认：</strong><ul>" + pl.follow_up_questions.map((it) => `<li>${escapeHtml(it.question)}</li>`).join("") + "</ul>";
+        warnContainer.appendChild(q);
+      }
+      if (pl.conflicts && pl.conflicts.length) {
+        const c = document.createElement("div");
+        c.className = "conflict-box";
+        c.innerHTML = "<strong>手改锁保护提示：</strong><ul>" + pl.conflicts.map((it) => `<li>${escapeHtml(it.message)}</li>`).join("") + "</ul>";
+        warnContainer.appendChild(c);
+      }
+    };
+    renderWarningsInPlace();
+
+    // 汇总条引用（供原地刷新金额/缺价行数/分单位数量）
+    const sumBar = document.createElement("div");
+    sumBar.className = "summary-bar";
+
+    const renderSummaryInPlace = () => {
+      const localTotals = recomputeCardTotalsLocal(draft, spec);
+      const unitsTxt = (localTotals.units || []).map((u) => `${u.total_quantity} ${u.unit}`).join("、");
+      sumBar.innerHTML = `
+        <span>参考总金额：<strong class="num-text">${escapeHtml(localTotals.total !== null ? formatMoney(localTotals.total) : "暂无（缺价不计零）")}</strong></span>
+        <span>缺价行数：<strong class="num-text">${escapeHtml(localTotals.missingCnt)}</strong></span>
+        ${unitsTxt ? `<span>分单位数量：<strong class="num-text">${escapeHtml(unitsTxt)}</strong></span>` : ""}
+      `;
+    };
+
+    // 串行化保存 Promise，确保用户在修改后立即点击确认入账时先等保存落盘，避免竞态
+    let inFlightSave = Promise.resolve();
+    let isSubmitting = false;
+
+    const persistDraft = async (rerenderCard = false) => {
+      if (locked || pl.locked || isSubmitting) return;
+      // 先立刻原地刷新前端试算汇总，保证 Tab 切换与视觉反馈零延迟
+      if (!rerenderCard) renderSummaryInPlace();
+      const saveTask = async () => {
+        try {
+          const res = await apiFetch(`/api/chat/sessions/${encodeURIComponent(state.currentSessionId)}/draft`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ draft }),
+          });
+          // 若请求返回时卡片已提交锁定或正在提交，不回写旧状态以免覆盖锁定态
+          if (pl.locked || isSubmitting) return;
+          pl.draft = res.draft;
+          pl.computed_total_amount = res.computed_total_amount;
+          pl.missing_price_count = res.missing_price_count;
+          pl.unit_aggregates = res.unit_aggregates;
+          pl.follow_up_questions = res.follow_up_questions;
+          pl.mixed_unit_warning = res.mixed_unit_warning;
+          if (state.currentSession) {
+            state.currentSession.active_draft = { ...res.draft, _draft_message_id: msg.message_id, _source_text: pl.source_text || "" };
+            state.currentSession.active_draft_status = res.active_draft_status;
+          }
+          if (rerenderCard) {
+            renderChatArea();
+          } else {
+            // 原地刷新预警与汇总，严格保留输入框 DOM 与 Tab 焦点不滚底
+            renderWarningsInPlace();
+            renderSummaryInPlace();
+          }
+        } catch (err) {
+          if (!pl.locked) showToast("保存手改失败：" + err.message, "error");
+        }
+      };
+      inFlightSave = inFlightSave.then(saveTask);
+      await inFlightSave;
+    };
 
     // 表头可编辑区
     const hdrGrid = document.createElement("div");
     hdrGrid.className = "header-editor-grid";
     hdrGrid.style.marginTop = "10px";
-
-    const persistDraft = async () => {
-      try {
-        const res = await apiFetch(`/api/chat/sessions/${encodeURIComponent(state.currentSessionId)}/draft`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ draft }),
-        });
-        pl.draft = res.draft;
-        pl.computed_total_amount = res.computed_total_amount;
-        pl.missing_price_count = res.missing_price_count;
-        pl.unit_aggregates = res.unit_aggregates;
-        pl.follow_up_questions = res.follow_up_questions;
-        pl.mixed_unit_warning = res.mixed_unit_warning;
-        if (state.currentSession) {
-          state.currentSession.active_draft = { ...res.draft, _draft_message_id: msg.message_id, _source_text: pl.source_text || "" };
-          state.currentSession.active_draft_status = res.active_draft_status;
-        }
-        renderChatArea();
-      } catch (err) {
-        showToast("保存手改失败：" + err.message, "error");
-      }
-    };
 
     (spec.header_fields || []).forEach((hf) => {
       const lbl = document.createElement("label");
@@ -715,7 +755,16 @@
       inp.onchange = async () => {
         draft.header[hf.field_key] = inp.value;
         draft.manually_edited_header_keys = Array.from(new Set([...(draft.manually_edited_header_keys || []), hf.field_key]));
-        await persistDraft();
+        // 原地更新手改锁外观，绝不销毁输入框
+        inp.classList.add("cell-locked");
+        if (!lbl.querySelector(".lock-chip")) {
+          const chip = document.createElement("span");
+          chip.className = "lock-chip";
+          chip.textContent = "已手改";
+          lbl.insertBefore(chip, inp);
+        }
+        if (!String(inp.value).startsWith("MISSING_YEAR:")) inp.style.borderColor = "";
+        await persistDraft(false);
       };
       lbl.appendChild(inp);
       hdrGrid.appendChild(lbl);
@@ -736,7 +785,7 @@
       addBtn.onclick = async () => {
         draft.items = draft.items || [];
         draft.items.push({});
-        await persistDraft();
+        await persistDraft(true);
       };
       secBar.appendChild(addBtn);
     }
@@ -761,6 +810,8 @@
     tbl.appendChild(thead);
 
     const tbody = document.createElement("tbody");
+    // 记录金额格引用以便修改数量/单价时原地刷新未锁定金额格显示
+    const rowAmtInputs = {};
     (draft.items || []).forEach((rowObj, rIdx) => {
       const tr = document.createElement("tr");
       cols.forEach((c) => {
@@ -774,10 +825,18 @@
         inp.setAttribute("aria-label", `第 ${rIdx + 1} 行 ${c.label}`);
         if (["number", "integer"].includes(c.field_type) || ["quantity", "unit_price", "amount"].includes(c.semantic_role)) inp.classList.add("input-num");
         if (cellLocked) inp.classList.add("cell-locked");
+        if (c.semantic_role === "amount") rowAmtInputs[rIdx] = { inp, fieldKey: c.field_key };
         inp.onchange = async () => {
           rowObj[c.field_key] = inp.value === "" ? null : inp.value;
           draft.manually_edited_item_cells = Array.from(new Set([...(draft.manually_edited_item_cells || []), cid]));
-          await persistDraft();
+          inp.classList.add("cell-locked");
+          // 原地重算并同步未锁定的金额单元格显示（不重建 DOM、不丢 Tab 焦点）
+          renderSummaryInPlace();
+          const amtInfo = rowAmtInputs[rIdx];
+          if (amtInfo && document.activeElement !== amtInfo.inp && !draft.manually_edited_item_cells.includes(`${rIdx}.${amtInfo.fieldKey}`)) {
+            amtInfo.inp.value = rowObj[amtInfo.fieldKey] ?? "";
+          }
+          await persistDraft(false);
         };
         td.appendChild(inp);
         tr.appendChild(td);
@@ -799,7 +858,7 @@
               return rn > rIdx ? `${rn - 1}${cid.slice(dot)}` : cid;
             })
             .filter(Boolean);
-          await persistDraft();
+          await persistDraft(true);
         };
         delTd.appendChild(delBtn);
         tr.appendChild(delTd);
@@ -810,16 +869,8 @@
     tblWrap.appendChild(tbl);
     card.appendChild(tblWrap);
 
-    // 汇总条
-    const localTotals = recomputeCardTotalsLocal(draft, spec);
-    const unitsTxt = (localTotals.units || []).map((u) => `${u.total_quantity} ${u.unit}`).join("、");
-    const sumBar = document.createElement("div");
-    sumBar.className = "summary-bar";
-    sumBar.innerHTML = `
-      <span>参考总金额：<strong class="num-text">${escapeHtml(localTotals.total !== null ? formatMoney(localTotals.total) : "暂无（缺价不计零）")}</strong></span>
-      <span>缺价行数：<strong class="num-text">${escapeHtml(localTotals.missingCnt)}</strong></span>
-      ${unitsTxt ? `<span>分单位数量：<strong class="num-text">${escapeHtml(unitsTxt)}</strong></span>` : ""}
-    `;
+    // 渲染初始汇总条
+    renderSummaryInPlace();
     card.appendChild(sumBar);
 
     // 操作按钮区
@@ -831,6 +882,10 @@
       commitBtn.className = "btn btn-primary";
       commitBtn.textContent = "确认入账并出表";
       commitBtn.onclick = async () => {
+        if (isSubmitting) return;
+        // 先等待可能正在进行的单格失焦保存请求落盘，消除手改与点击提交竞态
+        await inFlightSave;
+        isSubmitting = true;
         commitBtn.disabled = true;
         commitBtn.textContent = "正在核验并出表...";
         try {
@@ -844,10 +899,12 @@
               extractor_mode: state.status?.mode === "llm" ? "llm" : "offline",
             }),
           });
+          pl.locked = true;
           applySessionDetail(res.session);
           await refreshStatus();
           showToast(res.replayed ? "已防重放返回原单据" : "已正式确认入账并生成原格式文件", res.replayed ? "warning" : "success");
         } catch (err) {
+          isSubmitting = false;
           showToast(err.message, "error", 5500);
           commitBtn.disabled = false;
           commitBtn.textContent = "确认入账并出表";
