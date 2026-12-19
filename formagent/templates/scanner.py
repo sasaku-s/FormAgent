@@ -40,6 +40,7 @@ from formagent.schemas import (  # 模板扫描结果与候选规格契约
     TemplateScanResult,
     TemplateSpec,
 )
+from formagent.templates.renderer import detect_unconditional_qty_sum_formulas  # 复用混合单位公式风险检测
 
 # 仅允许的安全模板扩展名白名单
 ALLOWED_TEMPLATE_EXTENSIONS = {".xlsx", ".docx"}
@@ -114,36 +115,241 @@ def archive_readonly_file(src_path: Path, dest_dir: Path, orig_filename: str) ->
 
 
 # ==================== 【块 3】Excel (.xlsx) 结构扫描与候选推断 ====================
-def _infer_semantic_from_label(label: str) -> tuple[str, str]:
+# 表尾行关键词（用于动态探测明细容量时及时停止，及 Word 跳过表尾选样例行）
+_FOOTER_KEYWORDS = ("合计", "总计", "小计", "汇总", "签字", "审批", "验收意见", "制单", "审核", "批准")
+# 常见英文/双语 Word 占位符词表（键为规范化小写标识，值为 (建议中文名, 数据类型, 语义角色)）
+_BILINGUAL_PLACEHOLDER_MAP: dict[str, tuple[str, str, str]] = {
+    "project_name": ("项目名称", "text", "subject"),
+    "project": ("项目名称", "text", "subject"),
+    "entry_date": ("进场日期", "date", "date"),
+    "apply_date": ("申请日期", "date", "date"),
+    "record_date": ("业务日期", "date", "date"),
+    "date": ("日期", "date", "date"),
+    "supplier": ("供应商", "text", "none"),
+    "vendor": ("供应商", "text", "none"),
+    "inspector": ("验收人", "text", "none"),
+    "department": ("部门", "text", "subject"),
+    "dept": ("部门", "text", "subject"),
+    "applicant": ("申请人", "text", "none"),
+    "reason": ("事由", "text", "none"),
+    "remark": ("备注", "text", "none"),
+    "remarks": ("备注", "text", "none"),
+    "total_amount": ("总金额", "number", "none"),
+    "doc_no": ("单据编号", "text", "business_key"),
+    "order_no": ("单据编号", "text", "business_key"),
+    "code": ("编号", "text", "business_key"),
+}
+
+
+def _suggest_placeholder_meta(ph: str) -> tuple[str, str, str]:
     """
-    根据中文列标题或字段标签初步推测 (field_type, semantic_role)。
+    为 Word 占位符（中英文均可）推断建议中文名、数据类型与语义角色。
 
     参数：
-        label: 中文字段名或列标题。
+        ph: 原始占位符名称（如 project_name、进场日期）。
+
+    返回值：
+        (建议中文名, field_type, semantic_role) 三元组。
+    """
+    clean = ph.strip()
+    norm = clean.lower().replace("-", "_").replace(" ", "_")
+    # 1. 优先命中通用双语词表
+    if norm in _BILINGUAL_PLACEHOLDER_MAP:
+        return _BILINGUAL_PLACEHOLDER_MAP[norm]
+    # 2. 若包含常见英文词根，回退到上下文推断
+    ftype, srole = _infer_semantic_from_label(clean, scope="header")
+    return (clean, ftype, srole)
+
+
+def _infer_semantic_from_label(label: str, scope: str = "detail") -> tuple[str, str]:
+    """
+    按表头（header）或明细（detail）上下文分离推断字段类型与语义角色。
+
+    参数：
+        label: 中英文标签或列标题。
+        scope: 字段位置上下文（'header' 或 'detail'）。
 
     返回值：
         (数据类型, 语义角色) 二元组。
     """
     text = label.strip()
-    if any(k in text for k in ("日期", "时间", "进场日")):
+    low = text.lower()
+
+    # 通用高优先级：日期/时间、业务编码
+    if any(k in text for k in ("日期", "时间", "进场日")) or any(k in low for k in ("date", "day", "time")):
         return ("date", "date")
-    if any(k in text for k in ("数量", "重量", "方量", "张数", "件数")):
-        return ("number", "quantity")
-    if any(k in text for k in ("单价",)):
-        return ("number", "unit_price")
-    if any(k in text for k in ("金额", "合价", "总价", "费用")):
-        return ("number", "amount")
-    if any(k in text for k in ("单位",)):
-        return ("text", "unit")
-    if any(k in text for k in ("材料", "名称", "品名", "费用类别", "项目名称", "科目")):
-        return ("text", "material_or_item")
-    if any(k in text for k in ("规格", "型号")):
-        return ("text", "spec")
-    if any(k in text for k in ("编码", "单号", "编号")):
+    if any(k in text for k in ("编码", "单号", "编号")) or any(k in low for k in ("code", "order_no", "doc_no")):
         return ("text", "business_key")
-    if any(k in text for k in ("项目", "工程", "部门", "申请人", "供应商")):
-        return ("text", "subject")
+
+    if scope == "header":
+        # 表头主体优先识别项目/工程/部门
+        if any(k in text for k in ("项目名称", "项目", "工程名称", "工程", "报销部门", "部门")) or any(
+            k in low for k in ("project", "department", "dept")
+        ):
+            return ("text", "subject")
+        # 供应商、申请人、验收人、事由、备注等默认保持 none（无主体时再按后置规则提升）
+        if any(k in text for k in ("供应商", "供货", "申请人", "验收人", "审批人", "经办人", "事由", "备注")) or any(
+            k in low for k in ("supplier", "vendor", "applicant", "inspector", "reason", "remark")
+        ):
+            return ("text", "none")
+        return ("text", "none")
+
+    # 明细列上下文：类别/品名/科目优先于「费用」，防止「费用类别」被误推为金额列
+    has_numeric_suffix = any(k in text for k in ("金额", "单价", "数量", "规格", "合价", "总价"))
+    if (
+        any(k in text for k in ("类别", "分类", "类型", "科目", "材料", "品名", "名称"))
+        or any(k in low for k in ("item", "category", "material", "name"))
+    ) and not has_numeric_suffix:
+        return ("text", "material_or_item")
+    if any(k in text for k in ("摘要", "说明", "备注")) or any(k in low for k in ("desc", "remark")):
+        return ("text", "none")
+    if any(k in text for k in ("规格", "型号", "材质")) or any(k in low for k in ("spec", "model")):
+        return ("text", "spec")
+    if any(k in text for k in ("单位", "计量单位")) or ("unit" in low and "price" not in low):
+        return ("text", "unit")
+    if any(k in text for k in ("张数", "件数", "次数")) or ("count" in low):
+        return ("integer", "quantity")
+    if any(k in text for k in ("数量", "重量", "方量")) or any(k in low for k in ("qty", "quantity")):
+        return ("number", "quantity")
+    if any(k in text for k in ("单价", "价格")) or ("price" in low):
+        return ("number", "unit_price")
+    if any(k in text for k in ("金额", "合价", "总价", "报销额", "费用")) or any(k in low for k in ("amount", "total")):
+        return ("number", "amount")
     return ("text", "none")
+
+
+def _normalize_header_roles(headers: list[HeaderFieldSpec]) -> None:
+    """
+    对自动推断的表头字段执行单值角色去重与 subject 唯一性规范化。
+
+    规则：
+        - 同一单值角色（subject / date / business_key）仅保留优先级最高的一个；
+        - 若未检出 subject，则将第一个含供应商/申请人/客户等词的表头提升为唯一 subject。
+    """
+    # 1. 确保 subject 唯一：项目/部门优先
+    def _subject_priority(hf: HeaderFieldSpec) -> int:
+        """
+        计算表头字段作为唯一核心对象（subject）的优先级（数值越小优先级越高）。
+
+        参数：
+            hf: 待排序的表头字段规格。
+
+        返回值：
+            0 表示项目/工程/部门高优先级；1 表示其余候选。
+        """
+        lbl = f"{hf.label} {hf.target_ref}".lower()
+        if any(k in lbl for k in ("项目", "工程", "部门", "project", "department", "dept")):
+            return 0
+        return 1
+
+    subjects = [hf for hf in headers if hf.semantic_role == "subject"]
+    if len(subjects) > 1:
+        subjects_sorted = sorted(subjects, key=_subject_priority)
+        for extra in subjects_sorted[1:]:
+            extra.semantic_role = "none"
+    elif not subjects:
+        for hf in headers:
+            lbl = f"{hf.label} {hf.target_ref}".lower()
+            if any(k in lbl for k in ("供应商", "供货", "申请人", "客户", "单位", "经办人", "supplier", "applicant")):
+                hf.semantic_role = "subject"
+                break
+
+    # 2. 其余表头单值角色去重（date / business_key）
+    for role in ("date", "business_key"):
+        seen = False
+        for hf in headers:
+            if hf.semantic_role == role:
+                if seen:
+                    hf.semantic_role = "none"
+                else:
+                    seen = True
+
+
+def _normalize_detail_roles(columns: list[DetailColumnSpec]) -> None:
+    """
+    对自动推断的明细列执行单值角色去重，避免重复绑定导致保存校验失败。
+    """
+    unique_roles = ("material_or_item", "quantity", "unit", "unit_price", "amount", "business_key")
+    for role in unique_roles:
+        seen = False
+        for col in columns:
+            if col.semantic_role == role:
+                if seen:
+                    col.semantic_role = "none"
+                else:
+                    seen = True
+
+
+def _row_has_border(ws: openpyxl.worksheet.worksheet.Worksheet, row_idx: int, max_col: int) -> bool:
+    """
+    判断指定 Excel 行内是否存在可见边框样式，用于识别预留空白明细行。
+    """
+    for c_idx in range(1, min(max_col, 15) + 1):
+        b = ws.cell(row=row_idx, column=c_idx).border
+        if b and any(getattr(side, "style", None) for side in (b.left, b.right, b.top, b.bottom)):
+            return True
+    return False
+
+
+def _detect_excel_detail_max_rows(
+    ws: openpyxl.worksheet.worksheet.Worksheet,
+    header_row_idx: int,
+    start_row: int,
+) -> int | None:
+    """
+    从明细起始行向下动态探测单页模板真实预留容量，遇到表尾或汇总公式行立即停止。
+
+    参数：
+        ws: openpyxl 工作表对象。
+        header_row_idx: 明细标题行号。
+        start_row: 明细数据起始行号。
+
+    返回值：
+        检出的明确预留行数（>0），若下方无明显边界则返回 None。
+    """
+    limit_row = min(max(ws.max_row or start_row, start_row), start_row + 200)
+    max_col = max(ws.max_column or 1, 1)
+    reserved_count = 0
+    saw_boundary = False
+    prev_seq: int | None = None
+
+    for r_idx in range(start_row, limit_row + 1):
+        row_vals = [ws.cell(row=r_idx, column=c).value for c in range(1, min(max_col, 20) + 1)]
+        row_texts = [str(v).strip() for v in row_vals if v is not None and str(v).strip()]
+
+        # 遇到表尾标识关键词行，立即停止且不计入容量
+        if any(any(kw in txt for kw in _FOOTER_KEYWORDS) for txt in row_texts):
+            saw_boundary = True
+            break
+
+        # 遇到纵向汇总公式行（SUM / SUBTOTAL / AVERAGE），立即停止且不计入容量
+        if any(
+            isinstance(v, str) and re.search(r"^=\s*(?:SUM|SUBTOTAL|AVERAGE)\s*\(", v, re.IGNORECASE)
+            for v in row_vals
+        ):
+            saw_boundary = True
+            break
+
+        # 判断是否为有效预留明细行：连续整数序号、可见边框、或包含行内公式
+        first_val = row_vals[0] if row_vals else None
+        is_seq = False
+        if isinstance(first_val, (int, float)) and float(first_val).is_integer():
+            seq_int = int(first_val)
+            if (prev_seq is None and seq_int == 1) or (prev_seq is not None and seq_int == prev_seq + 1):
+                is_seq = True
+                prev_seq = seq_int
+        has_inline_formula = any(isinstance(v, str) and v.startswith("=") for v in row_vals)
+        has_border = _row_has_border(ws, r_idx, max_col)
+
+        if is_seq or has_inline_formula or has_border:
+            reserved_count += 1
+        elif r_idx > header_row_idx + 1 and reserved_count > 0:
+            # 遇到空无样式分隔行时停止，防止误吞下方签名栏
+            break
+
+    if reserved_count > 0 and (saw_boundary or prev_seq is not None):
+        return reserved_count
+    return None
 
 
 def _scan_xlsx(file_path: Path, orig_sha256: str) -> TemplateScanResult:
@@ -175,6 +381,7 @@ def _scan_xlsx(file_path: Path, orig_sha256: str) -> TemplateScanResult:
     suggested_columns: list[DetailColumnSpec] = []
     primary_sheet = sheet_names[0] if sheet_names else "Sheet1"
     suggested_start_row = 7
+    suggested_max_rows: int | None = None
 
     try:
         for sname in sheet_names:
@@ -238,13 +445,15 @@ def _scan_xlsx(file_path: Path, orig_sha256: str) -> TemplateScanResult:
 
             if header_row_idx:
                 suggested_start_row = header_row_idx + 1
-                # 提取明细列候选
+                # 动态探测真实预留明细行数（不再硬编码 8）
+                suggested_max_rows = _detect_excel_detail_max_rows(ws0, header_row_idx, suggested_start_row)
+                # 提取明细列候选（显式传入 scope="detail"）
                 for c_idx in range(1, min(ws0.max_column or 1, 15) + 1):
                     title = str(ws0.cell(row=header_row_idx, column=c_idx).value or "").strip()
                     if not title or title in ("序号",):
                         continue
                     col_letter = openpyxl.utils.get_column_letter(c_idx)
-                    ftype, srole = _infer_semantic_from_label(title)
+                    ftype, srole = _infer_semantic_from_label(title, scope="detail")
                     sample_val = ws0.cell(row=suggested_start_row, column=c_idx).value
                     is_formula_col = isinstance(sample_val, str) and sample_val.startswith("=")
                     suggested_columns.append(
@@ -259,14 +468,14 @@ def _scan_xlsx(file_path: Path, orig_sha256: str) -> TemplateScanResult:
                             is_formula_col=is_formula_col,
                         )
                     )
-                # 扫描明细标题行之上的标签（如“项目名称：”）推测表头候选
+                # 扫描明细标题行之上的标签（如“项目名称：”）推测表头候选（显式传入 scope="header"）
                 for r_idx in range(1, header_row_idx):
                     for c_idx in range(1, min(ws0.max_column or 1, 12)):
                         raw_txt = str(ws0.cell(row=r_idx, column=c_idx).value or "").strip()
                         if raw_txt.endswith(("：", ":")):
                             clean_lbl = raw_txt.rstrip("：:").strip()
                             target_coord = f"{openpyxl.utils.get_column_letter(c_idx + 1)}{r_idx}"
-                            ftype, srole = _infer_semantic_from_label(clean_lbl)
+                            ftype, srole = _infer_semantic_from_label(clean_lbl, scope="header")
                             suggested_headers.append(
                                 HeaderFieldSpec(
                                     field_key=f"hdr_{target_coord.lower()}",
@@ -279,6 +488,22 @@ def _scan_xlsx(file_path: Path, orig_sha256: str) -> TemplateScanResult:
                                     target_ref=target_coord,
                                 )
                             )
+                # 后置唯一性规范化，确保表头 subject 最多 1 个且明细无重复单值角色
+                _normalize_header_roles(suggested_headers)
+                _normalize_detail_roles(suggested_columns)
+
+                # 若候选数量列存在无条件汇总公式，提前向用户预警混单位风险
+                qty_col = next((c for c in suggested_columns if c.semantic_role == "quantity"), None)
+                if qty_col:
+                    risky_formulas = detect_unconditional_qty_sum_formulas(
+                        ws0, qty_col.column_ref, suggested_start_row, suggested_max_rows
+                    )
+                    if risky_formulas:
+                        detail_desc = "、".join(f"{r['coord']}({r['formula']})" for r in risky_formulas)
+                        warnings.append(
+                            f"数量列 {qty_col.column_ref} 存在无条件汇总公式 {detail_desc}；"
+                            "该模板仅适合同单位录入，混合计量单位提交将被系统拦截防误加。"
+                        )
     finally:
         wb.close()
 
@@ -299,7 +524,7 @@ def _scan_xlsx(file_path: Path, orig_sha256: str) -> TemplateScanResult:
                 enabled=bool(suggested_columns),
                 sheet_name=primary_sheet,
                 start_row=suggested_start_row,
-                max_rows=8,
+                max_rows=suggested_max_rows,
                 columns=suggested_columns,
             ),
         ),
@@ -359,12 +584,12 @@ def _scan_docx(file_path: Path, orig_sha256: str) -> TemplateScanResult:
     if "w:txbxContent" in body_xml or "v:shape" in body_xml:
         warnings.append("检测到文本框或浮动图形对象，首版仅支持正文段落与常规表格中的占位符。")
 
-    # 根据占位符与表格生成候选规格（对纯中文占位符生成唯一去重 field_key）
+    # 根据占位符与表格生成候选规格（通用双语映射 + 唯一去重 field_key）
     suggested_headers: list[HeaderFieldSpec] = []
     used_header_keys: set[str] = set()
     for idx, ph in enumerate(placeholders, start=1):
-        # 推断该占位符的数据类型与语义角色
-        ftype, srole = _infer_semantic_from_label(ph)
+        # 推断该占位符的建议中文名、数据类型与语义角色
+        suggested_label, ftype, srole = _suggest_placeholder_meta(ph)
         # 仅保留字母数字下划线作为候选键；纯中文清洗后为空或重复时回退为 ph_{idx}
         raw_key = re.sub(r"[^A-Za-z0-9_]", "_", ph).strip("_").lower()
         if not raw_key or not re.search(r"[a-z0-9]", raw_key) or raw_key in used_header_keys:
@@ -374,25 +599,30 @@ def _scan_docx(file_path: Path, orig_sha256: str) -> TemplateScanResult:
         else:
             cand_key = raw_key
         used_header_keys.add(cand_key)
+        # 别名去重保留中文建议名与原始占位符名
+        alias_list = [suggested_label] if suggested_label == ph else [suggested_label, ph]
         suggested_headers.append(
             HeaderFieldSpec(
                 field_key=cand_key,
-                label=ph,
-                aliases=[ph],
+                label=suggested_label,
+                aliases=alias_list,
                 field_type=ftype,  # type: ignore[arg-type]
                 required=False,
                 semantic_role=srole,  # type: ignore[arg-type]
                 target_ref=ph,
             )
         )
+    # 规范化表头单值角色（确保最多一个 subject）
+    _normalize_header_roles(suggested_headers)
 
     suggested_cols: list[DetailColumnSpec] = []
+    sample_row_idx: int | None = None
     if word_tables and word_tables[0]["preview_rows"]:
         first_row = word_tables[0]["preview_rows"][0]
         for c_idx, title in enumerate(first_row):
             if not title or title in ("序号",):
                 continue
-            ftype, srole = _infer_semantic_from_label(title)
+            ftype, srole = _infer_semantic_from_label(title, scope="detail")
             suggested_cols.append(
                 DetailColumnSpec(
                     field_key=f"wcol_{c_idx}",
@@ -405,6 +635,16 @@ def _scan_docx(file_path: Path, orig_sha256: str) -> TemplateScanResult:
                     is_formula_col=False,
                 )
             )
+        _normalize_detail_roles(suggested_cols)
+        # 跳过明显为表尾合计/签字/备注的行，定位首个数据样例行
+        for r_i in range(1, len(word_tables[0]["preview_rows"])):
+            row_joined = " ".join(word_tables[0]["preview_rows"][r_i])
+            if any(kw in row_joined for kw in _FOOTER_KEYWORDS):
+                continue
+            sample_row_idx = r_i
+            break
+        if sample_row_idx is None and word_tables[0]["row_count"] > 1:
+            sample_row_idx = 1
 
     return TemplateScanResult(
         file_type="docx",
@@ -422,7 +662,7 @@ def _scan_docx(file_path: Path, orig_sha256: str) -> TemplateScanResult:
                 start_row=2,
                 max_rows=None,
                 word_table_index=0 if word_tables else None,
-                word_sample_row_index=1 if (word_tables and word_tables[0]["row_count"] > 1) else None,
+                word_sample_row_index=sample_row_idx,
                 columns=suggested_cols,
             ),
         ),

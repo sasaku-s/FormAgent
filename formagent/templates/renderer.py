@@ -67,6 +67,234 @@ class CapacityExceededError(ValueError):
         )
 
 
+class MixedUnitFormulaError(ValueError):
+    """
+    混合计量单位录入且原模板数量列存在无条件汇总公式时抛出的受控异常。
+
+    用途：
+        在出表前拦截会把不同计量单位（如吨与方）错误相加的危险模板，
+        保留草稿并提示用户按单位拆单或换用无数量总计/分单位汇总模板。
+    """
+
+    def __init__(self, formula_cells: list[dict[str, str]], units: list[str]) -> None:
+        """
+        初始化混合单位误加公式异常，记录冲突公式格坐标与混录单位列表。
+
+        参数：
+            formula_cells: 命中的无条件汇总公式单元格列表（每项含 coord 与 formula）。
+            units: 本次明细中检出的去重非空计量单位列表。
+
+        返回值：
+            None。
+        """
+        self.formula_cells = formula_cells
+        self.units = units
+        # 拼接冲突单元格坐标与原公式，便于用户和开发者直观定位问题
+        cell_desc = "、".join(f"{item['coord']}({item['formula']})" for item in formula_cells)
+        units_desc = "、".join(units)
+        super().__init__(
+            f"检测到混合计量单位（{units_desc}），且原模板数量列存在无条件汇总公式 {cell_desc}，"
+            "继续生成会导致不同单位被错误相加！已拦截出表并保留完整草稿，"
+            "请按单位拆单提交，或改用不含数量总计/支持分单位汇总的模板。"
+        )
+
+
+def _strip_conditional_aggregates(formula_body: str) -> str:
+    """
+    从公式文本中剔除 SUMIF / SUMIFS 等条件聚合子表达式，避免误判合法的分单位统计公式。
+
+    参数：
+        formula_body: 去除前导等号后的公式字符串。
+
+    返回值：
+        剔除条件聚合函数调用后的剩余公式文本。
+    """
+    result = formula_body
+    # 匹配 SUMIF( / SUMIFS( / AVERAGEIF( / AVERAGEIFS( / COUNTIF( / COUNTIFS(
+    cond_re = re.compile(r"\b(?:SUMIFS|SUMIF|AVERAGEIFS|AVERAGEIF|COUNTIFS|COUNTIF)\s*\(", re.IGNORECASE)
+    while True:
+        match = cond_re.search(result)
+        if not match:
+            break
+        # 从左括号开始做括号配对，整段剥离该条件聚合函数调用
+        start = match.start()
+        depth = 0
+        end = match.end() - 1
+        for pos in range(end, len(result)):
+            if result[pos] == "(":
+                depth += 1
+            elif result[pos] == ")":
+                depth -= 1
+                if depth == 0:
+                    end = pos
+                    break
+        result = result[:start] + " " + result[end + 1 :]
+    return result
+
+
+def _refs_overlap_qty_detail_rows(
+    expr_text: str,
+    qty_col_letter: str,
+    start_row: int,
+    max_rows: int | None,
+) -> bool:
+    """
+    判断无条件求和参数片段是否引用了数量列明细行区间（至少 1 个区间或 >=2 个单格）。
+
+    参数：
+        expr_text: 求和函数的参数文本或公式主体。
+        qty_col_letter: 数量列字母（如 E）。
+        start_row: 明细起始行号（1 基）。
+        max_rows: 单页最大明细行数（None 表示不限上界）。
+
+    返回值：
+        True 表示命中数量列明细区间无条件求和；False 表示未命中。
+    """
+    col = re.escape(qty_col_letter.upper())
+    upper_row = (start_row + max_rows - 1) if max_rows is not None else 10**9
+
+    # 1. 匹配列区间引用，如 E7:E14、$E$7:$E$14、E7:G14（含跨列涵盖数量列的情况）
+    range_re = re.compile(r"\$?([A-Za-z]+)\$?(\d+)\s*:\s*\$?([A-Za-z]+)\$?(\d+)")
+    qty_col_idx = openpyxl.utils.column_index_from_string(qty_col_letter.upper())
+    for m in range_re.finditer(expr_text):
+        c1 = openpyxl.utils.column_index_from_string(m.group(1).upper())
+        r1 = int(m.group(2))
+        c2 = openpyxl.utils.column_index_from_string(m.group(3).upper())
+        r2 = int(m.group(4))
+        lo_c, hi_c = min(c1, c2), max(c1, c2)
+        lo_r, hi_r = min(r1, r2), max(r1, r2)
+        # 若引用区域覆盖数量列且与明细行区间至少重叠 2 行，视为危险无条件求和
+        overlap_start = max(lo_r, start_row)
+        overlap_end = min(hi_r, upper_row)
+        if lo_c <= qty_col_idx <= hi_c and overlap_end - overlap_start >= 1:
+            return True
+
+    # 2. 匹配多个数量列单元格直接引用（如 SUM(E7,E8) 或 =E7+E8）
+    single_re = re.compile(rf"(?<![A-Za-z0-9_])\$?{col}\$?(\d+)(?![A-Za-z0-9_:])", re.IGNORECASE)
+    hit_rows: set[int] = set()
+    for m in single_re.finditer(expr_text):
+        r_num = int(m.group(1))
+        if start_row <= r_num <= upper_row:
+            hit_rows.add(r_num)
+    return len(hit_rows) >= 2
+
+
+def detect_unconditional_qty_sum_formulas(
+    ws: openpyxl.worksheet.worksheet.Worksheet,
+    qty_col_letter: str,
+    start_row: int,
+    max_rows: int | None = None,
+) -> list[dict[str, str]]:
+    """
+    扫描工作表中所有对数量列明细行执行无条件求和的危险公式格。
+
+    覆盖模式：
+        - SUM(...) / SUBTOTAL(9|109, ...)
+        - 直接相加表达式（如 =E7+E8+E9）
+        - 兼容绝对引用 $E$7:$E$14 与大小写，显式排除 SUMIF / SUMIFS 条件汇总。
+
+    参数：
+        ws: openpyxl 工作表对象。
+        qty_col_letter: 数量列字母（如 E）。
+        start_row: 明细起始行号。
+        max_rows: 模板明细最大容量（None 表示不限上界）。
+
+    返回值：
+        命中风险的公式列表，每项为 {"coord": 坐标, "formula": 原公式}。
+    """
+    if not qty_col_letter:
+        return []
+    risky: list[dict[str, str]] = []
+    # 匹配 SUM(...) 与 SUBTOTAL(9|109, ...) 函数调用
+    sum_call_re = re.compile(r"\bSUM\s*\(([^()]*)\)", re.IGNORECASE)
+    subtotal_re = re.compile(r"\bSUBTOTAL\s*\(\s*(?:9|109)\s*,([^()]*)\)", re.IGNORECASE)
+    # 若明细区间内公式引用到自身，仍按坐标与原文逐格核查
+    for row_cells in ws.iter_rows(min_row=1, max_row=ws.max_row or 1, min_col=1, max_col=ws.max_column or 1):
+        for cell in row_cells:
+            val = cell.value
+            if not (isinstance(val, str) and val.startswith("=")):
+                continue
+            body = _strip_conditional_aggregates(val[1:])
+            is_risky = False
+            # 检查 SUM(...) 参数
+            for m in sum_call_re.finditer(body):
+                if _refs_overlap_qty_detail_rows(m.group(1), qty_col_letter, start_row, max_rows):
+                    is_risky = True
+                    break
+            # 检查 SUBTOTAL(9|109, ...) 参数
+            if not is_risky:
+                for m in subtotal_re.finditer(body):
+                    if _refs_overlap_qty_detail_rows(m.group(1), qty_col_letter, start_row, max_rows):
+                        is_risky = True
+                        break
+            # 检查直接用 + 号拼接两个及以上数量列单元格（如 =E7+E8）
+            if not is_risky and "+" in body:
+                if _refs_overlap_qty_detail_rows(body, qty_col_letter, start_row, max_rows):
+                    is_risky = True
+            if is_risky:
+                risky.append({"coord": cell.coordinate, "formula": val})
+    return risky
+
+
+def check_mixed_unit_formula_risk(
+    orig_template_path: Path,
+    spec: TemplateSpec,
+    items: list[dict[str, Any]],
+) -> None:
+    """
+    前置校验：若本次明细包含 >= 2 种不同计量单位且原模板数量列存在无条件汇总公式，立即拦截。
+
+    参数：
+        orig_template_path: 只读封存的原模板文件路径。
+        spec: 模板绑定规格。
+        items: 待写入明细行列表。
+
+    返回值：
+        None（存在风险时直接抛出 MixedUnitFormulaError）。
+    """
+    if spec.file_type != "xlsx" or not spec.detail_table.enabled or not items:
+        return
+    # 查找数量列与单位列配置（不同时具备则无法判定混单位）
+    qty_col = next((c for c in spec.detail_table.columns if c.semantic_role == "quantity"), None)
+    unit_col = next((c for c in spec.detail_table.columns if c.semantic_role == "unit"), None)
+    if not qty_col or not unit_col:
+        return
+
+    # 仅收集存在有效数量值的行所对应的非空计量单位（去重保序）
+    distinct_units: list[str] = []
+    seen_units: set[str] = set()
+    for row in items:
+        raw_qty = row.get(qty_col.field_key)
+        if raw_qty is None or str(raw_qty).strip() == "":
+            continue
+        raw_unit = row.get(unit_col.field_key)
+        unit_txt = str(raw_unit).strip() if raw_unit is not None else ""
+        if unit_txt and unit_txt not in seen_units:
+            seen_units.add(unit_txt)
+            distinct_units.append(unit_txt)
+
+    # 只有出现 >= 2 种不同单位时才触发公式风险扫描
+    if len(distinct_units) < 2:
+        return
+
+    wb = openpyxl.load_workbook(orig_template_path, data_only=False)
+    try:
+        target_sheet = spec.detail_table.sheet_name or wb.sheetnames[0]
+        if target_sheet not in wb.sheetnames:
+            return
+        ws = wb[target_sheet]
+        risky_cells = detect_unconditional_qty_sum_formulas(
+            ws=ws,
+            qty_col_letter=qty_col.column_ref,
+            start_row=spec.detail_table.start_row,
+            max_rows=spec.detail_table.max_rows,
+        )
+        if risky_cells:
+            raise MixedUnitFormulaError(risky_cells, distinct_units)
+    finally:
+        wb.close()
+
+
 def verify_generated_file(file_path: Path) -> bool:
     """
     回读校验生成后的 .xlsx 或 .docx 文件是否可读且未损坏。
@@ -176,6 +404,9 @@ def _render_xlsx(
     if spec.ledger_mode == "voucher" and spec.detail_table.max_rows is not None:
         if len(items) > spec.detail_table.max_rows:
             raise CapacityExceededError(len(items), spec.detail_table.max_rows)
+
+    # 写入前再次执行通用混合单位误加公式检查，防止绕过路由直接调用渲染器出表
+    check_mixed_unit_formula_risk(orig_template_path, spec, items)
 
     wb = openpyxl.load_workbook(orig_template_path, data_only=False)
     try:
@@ -368,10 +599,10 @@ def render_preview_copy(
     """
     # 确保试填目录存在
     preview_dir.mkdir(parents=True, exist_ok=True)
-    # 构造带真实扩展名的目标路径与 .tmp.<ext> 临时路径（保证 openpyxl/docx 回读识别后缀）
+    # 构造带真实扩展名的目标路径与随机短后缀 .tmp.<ext> 临时路径（避免并发冲突并保证回读识别后缀）
     ext = f".{spec.file_type}"
     target = preview_dir / f"preview_{uuid.uuid4().hex[:10]}{ext}"
-    tmp_path = preview_dir / f"{target.stem}.tmp{ext}"
+    tmp_path = preview_dir / f"{target.stem}.{uuid.uuid4().hex[:8]}.tmp{ext}"
 
     try:
         if spec.file_type == "xlsx":
@@ -411,10 +642,10 @@ def render_formal_record(
     """
     # 确保正式导出目录存在
     generated_dir.mkdir(parents=True, exist_ok=True)
-    # 构造正式目标路径与带真实扩展名的临时路径（如 rec_xxx_filled.tmp.xlsx）
+    # 构造正式目标路径与带随机短后缀的临时路径（如 rec_xxx_filled.a1b2c3d4.tmp.xlsx），杜绝并发写同临时文件
     ext = f".{spec.file_type}"
     final_path = generated_dir / f"{record_id}_filled{ext}"
-    tmp_path = generated_dir / f"{final_path.stem}.tmp{ext}"
+    tmp_path = generated_dir / f"{final_path.stem}.{uuid.uuid4().hex[:8]}.tmp{ext}"
 
     try:
         if spec.file_type == "xlsx":

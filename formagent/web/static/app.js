@@ -128,9 +128,17 @@
   function renderBindingRows(containerId, items, isHeader) {
     const box = document.getElementById(containerId);
     box.innerHTML = "";
+    // 顶部渲染清晰的中文表头行，明确复选框含义
+    const hdrRow = document.createElement("div");
+    hdrRow.className = "binding-row binding-header" + (isHeader ? " binding-row-header" : "");
+    hdrRow.innerHTML = isHeader
+      ? "<span>中文字段名</span><span>目标格/占位符</span><span>类型</span><span>语义角色</span><span class=\"chk-col\">必填</span><span class=\"chk-col\">操作</span>"
+      : "<span>中文列名</span><span>列号</span><span>类型</span><span>语义角色</span><span class=\"chk-col\">必填</span><span class=\"chk-col\">公式列</span><span class=\"chk-col\">操作</span>";
+    box.appendChild(hdrRow);
+
     items.forEach((item, idx) => {
       const row = document.createElement("div");
-      row.className = "binding-row";
+      row.className = "binding-row" + (isHeader ? " binding-row-header" : "");
 
       const lblInput = document.createElement("input");
       lblInput.type = "text";
@@ -138,7 +146,14 @@
       lblInput.placeholder = "中文名称";
       lblInput.onchange = () => {
         item.label = lblInput.value;
-        item.aliases = [lblInput.value];
+        // 保留原始英文占位符别名（如 Word），避免修改中文名后丢别名
+        const prevAliases = Array.isArray(item.aliases) ? item.aliases : [];
+        const rawRef = isHeader ? item.target_ref : item.column_ref;
+        const nextAliases = [lblInput.value];
+        if (rawRef && prevAliases.includes(rawRef) && !nextAliases.includes(rawRef)) {
+          nextAliases.push(rawRef);
+        }
+        item.aliases = nextAliases;
       };
 
       const refInput = document.createElement("input");
@@ -187,13 +202,6 @@
       reqChk.title = "必填";
       reqChk.onchange = () => { item.required = reqChk.checked; };
 
-      const flagChk = document.createElement("input");
-      flagChk.type = "checkbox";
-      flagChk.checked = isHeader ? false : Boolean(item.is_formula_col);
-      flagChk.disabled = isHeader;
-      flagChk.title = isHeader ? "表头" : "公式列(只读跳过)";
-      flagChk.onchange = () => { if (!isHeader) item.is_formula_col = flagChk.checked; };
-
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.className = "btn btn-secondary btn-sm";
@@ -203,9 +211,58 @@
         renderBindingRows(containerId, items, isHeader);
       };
 
-      row.append(lblInput, refInput, typeSel, roleSel, reqChk, flagChk, delBtn);
+      if (isHeader) {
+        // 表头映射去掉无用的禁用公式列复选框（6 列更宽敞不截断）
+        row.append(lblInput, refInput, typeSel, roleSel, reqChk, delBtn);
+      } else {
+        const flagChk = document.createElement("input");
+        flagChk.type = "checkbox";
+        flagChk.checked = Boolean(item.is_formula_col);
+        flagChk.title = "公式列(只读跳过)";
+        flagChk.onchange = () => { item.is_formula_col = flagChk.checked; };
+        row.append(lblInput, refInput, typeSel, roleSel, reqChk, flagChk, delBtn);
+      }
       box.appendChild(row);
     });
+  }
+
+  // 与后端 validate_template_spec 同口径的前端角色冲突预检
+  function validateTemplateSpecRolesClient(spec) {
+    const hdrUnique = { subject: "核心对象", date: "业务日期", business_key: "业务编码" };
+    const detUnique = {
+      material_or_item: "品名/科目",
+      quantity: "数量",
+      unit: "单位",
+      unit_price: "单价",
+      amount: "金额",
+      business_key: "业务编码",
+    };
+    const hdrSeen = {};
+    for (const hf of spec.header_fields || []) {
+      if (hdrUnique[hf.semantic_role]) {
+        hdrSeen[hf.semantic_role] = hdrSeen[hf.semantic_role] || [];
+        hdrSeen[hf.semantic_role].push(hf.label);
+      }
+    }
+    for (const [role, labels] of Object.entries(hdrSeen)) {
+      if (labels.length > 1) {
+        throw new Error(`表头语义角色冲突：「${hdrUnique[role]}」被多个字段重复绑定（${labels.join("、")}），请仅保留一个。`);
+      }
+    }
+    if (spec.detail_table && spec.detail_table.enabled) {
+      const detSeen = {};
+      for (const col of spec.detail_table.columns || []) {
+        if (detUnique[col.semantic_role]) {
+          detSeen[col.semantic_role] = detSeen[col.semantic_role] || [];
+          detSeen[col.semantic_role].push(col.label);
+        }
+      }
+      for (const [role, labels] of Object.entries(detSeen)) {
+        if (labels.length > 1) {
+          throw new Error(`明细语义角色冲突：「${detUnique[role]}」被多个列重复绑定（${labels.join("、")}），请仅保留一个。`);
+        }
+      }
+    }
   }
 
   document.getElementById("tpl-scan-btn").addEventListener("click", async () => {
@@ -252,7 +309,7 @@
       const spec = scan.suggested_spec;
       document.getElementById("tpl-ledger-mode").value = spec.ledger_mode;
       document.getElementById("tpl-start-row").value = spec.detail_table.start_row || 7;
-      document.getElementById("tpl-max-rows").value = spec.detail_table.max_rows || "";
+      document.getElementById("tpl-max-rows").value = spec.detail_table.max_rows ?? "";
       renderBindingRows("tpl-header-bindings", spec.header_fields, true);
       renderBindingRows("tpl-detail-bindings", spec.detail_table.columns, false);
     } catch (err) {
@@ -338,6 +395,7 @@
   document.getElementById("tpl-save-version-btn").addEventListener("click", async () => {
     try {
       const spec = collectCurrentTemplateSpec();
+      validateTemplateSpecRolesClient(spec);
       const name = document.getElementById("tpl-name-input").value.trim();
       if (!name) throw new Error("请填写模板名称");
       const aliases = document.getElementById("tpl-aliases-input").value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
@@ -356,6 +414,7 @@
       document.getElementById("tpl-save-status").textContent = `已保存模板 ${name}（版本 v${res.version_no}）`;
       await refreshTemplates();
     } catch (err) {
+      document.getElementById("tpl-save-status").textContent = "保存失败：" + err.message;
       alert(err.message);
     }
   });
@@ -366,7 +425,86 @@
     return appState.templates.find((t) => t.template_id === tid) || null;
   }
 
-  function renderDraftEditor() {
+  function toFloatOrNullClient(val) {
+    if (val === null || val === undefined || typeof val === "boolean") return null;
+    if (typeof val === "number") return Number.isFinite(val) ? val : null;
+    const txt = String(val).replace(/,/g, "").trim();
+    if (!txt) return null;
+    const n = Number(txt);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  // 与后端 compute_draft_totals 同口径的即时试算（严守手改锁，缺价绝不计 0）
+  function recomputeDraftTotalsClient() {
+    const tpl = getSelectedEntryTemplate();
+    const draft = appState.draft;
+    const totalEl = document.getElementById("entry-total-amount");
+    const missEl = document.getElementById("entry-missing-price-count");
+    if (!tpl || !draft) {
+      totalEl.textContent = "暂无（缺单价/未配置）";
+      missEl.textContent = "0";
+      return;
+    }
+    const roleCol = {};
+    for (const c of (tpl.spec.detail_table?.columns || [])) {
+      if (c.semantic_role && c.semantic_role !== "none" && !roleCol[c.semantic_role]) {
+        roleCol[c.semantic_role] = c.field_key;
+      }
+    }
+    const amtKey = roleCol.amount || "";
+    const qtyKey = roleCol.quantity || "";
+    const priceKey = roleCol.unit_price || "";
+    const hasPriceCfg = Boolean(priceKey || amtKey);
+    const lockedSet = new Set(draft.manually_edited_item_cells || []);
+
+    let total = 0;
+    let hasAmount = false;
+    let missingCnt = 0;
+
+    draft.items.forEach((row, idx) => {
+      const qty = qtyKey ? toFloatOrNullClient(row[qtyKey]) : null;
+      const price = priceKey ? toFloatOrNullClient(row[priceKey]) : null;
+      const explicitAmt = amtKey ? toFloatOrNullClient(row[amtKey]) : null;
+      const amtLocked = Boolean(amtKey && lockedSet.has(`${idx}.${amtKey}`));
+
+      let amt = null;
+      if (amtLocked) {
+        amt = explicitAmt !== null ? Math.round(explicitAmt * 10000) / 10000 : null;
+      } else if (qty !== null && price !== null) {
+        amt = Math.round(qty * price * 10000) / 10000;
+        if (amtKey) row[amtKey] = amt;
+      } else if (explicitAmt !== null) {
+        amt = Math.round(explicitAmt * 10000) / 10000;
+      }
+
+      if (hasPriceCfg && amt === null) {
+        missingCnt += 1;
+      } else if (amt !== null) {
+        total += amt;
+        hasAmount = true;
+      }
+    });
+
+    const roundedTotal = hasAmount ? Math.round(total * 10000) / 10000 : null;
+    totalEl.textContent = roundedTotal !== null ? `${roundedTotal} 元` : "暂无（缺单价/未配置）";
+    missEl.textContent = String(missingCnt);
+  }
+
+  function updateEntryCapacityBadge(tpl, draft) {
+    const countEl = document.getElementById("entry-row-count");
+    const maxEl = document.getElementById("entry-max-rows-label");
+    const warnEl = document.getElementById("entry-capacity-warning");
+    const scrollHint = document.getElementById("entry-scroll-hint");
+    const rowCnt = draft ? draft.items.length : 0;
+    const maxRows = tpl && tpl.spec && tpl.spec.ledger_mode === "voucher" ? tpl.spec.detail_table?.max_rows : null;
+    countEl.textContent = String(rowCnt);
+    maxEl.textContent = maxRows !== null && maxRows !== undefined ? String(maxRows) : "不限";
+    const over = maxRows !== null && maxRows !== undefined && rowCnt > maxRows;
+    warnEl.classList.toggle("hidden", !over);
+    scrollHint.classList.toggle("hidden", rowCnt <= 6);
+  }
+
+  function renderDraftEditor(scrollToBottom = false) {
     const tpl = getSelectedEntryTemplate();
     const draft = appState.draft;
     const hdrBox = document.getElementById("entry-header-editor");
@@ -374,8 +512,14 @@
     if (!tpl || !draft) {
       hdrBox.innerHTML = "";
       itemsBox.innerHTML = "";
+      updateEntryCapacityBadge(tpl, null);
+      recomputeDraftTotalsClient();
       return;
     }
+
+    // 渲染前先执行一次同口径即时试算，确保表格内未锁定金额格与底部汇总同步刷新
+    recomputeDraftTotalsClient();
+    updateEntryCapacityBadge(tpl, draft);
 
     const spec = tpl.spec;
     hdrBox.innerHTML = "";
@@ -458,6 +602,9 @@
     });
     itemsBox.innerHTML = "";
     itemsBox.appendChild(tbl);
+    if (scrollToBottom) {
+      itemsBox.scrollTop = itemsBox.scrollHeight;
+    }
   }
 
   function resetEntryDraft() {
@@ -495,7 +642,7 @@
       document.getElementById("entry-new-draft-btn").click();
     }
     appState.draft.items.push({});
-    renderDraftEditor();
+    renderDraftEditor(true);
   });
 
   document.getElementById("entry-extract-btn").addEventListener("click", async () => {
@@ -725,7 +872,7 @@
         let html = "<table><tr><th>流水号</th><th>日期</th><th>核心对象</th><th>来源</th><th>整单金额</th><th>筛选小计</th><th>操作</th></tr>";
         res.matched_records.forEach((r) => {
           const ridEsc = escapeHtml(r.record_id);
-          html += `<tr><td>${escapeHtml(r.seq_no)}</td><td>${escapeHtml(r.record_date || "")}</td><td>${escapeHtml(r.primary_subject || "")}</td><td>${escapeHtml(r.source_type)}</td><td>${escapeHtml(r.computed_total_amount ?? "")}</td><td>${escapeHtml(r.matched_subtotal_amount ?? "")}</td><td><button type="button" class="btn btn-secondary btn-sm record-detail-btn" data-rid="${ridEsc}">查看详情/修订历史</button> <a href="/api/records/${encodeURIComponent(r.record_id)}/download" target="_blank">下载原格式</a></td></tr>`;
+          html += `<tr><td>${escapeHtml(r.seq_no)}</td><td>${escapeHtml(r.record_date || "")}</td><td>${escapeHtml(r.primary_subject || "")}</td><td>${escapeHtml(r.source_type)}</td><td>${escapeHtml(r.computed_total_amount ?? "")}</td><td>${escapeHtml(r.matched_subtotal_amount ?? "")}</td><td><button type="button" class="btn btn-secondary btn-sm record-detail-btn" data-rid="${ridEsc}">查看详情/修订历史</button> <a href="/api/records/${encodeURIComponent(r.record_id)}/download" download>下载原格式</a></td></tr>`;
         });
         html += "</table>";
         tblBox.innerHTML = html;
@@ -745,10 +892,21 @@
     }
   });
 
-  document.getElementById("export-continuous-btn").addEventListener("click", () => {
+  document.getElementById("export-continuous-btn").addEventListener("click", async () => {
     const tid = document.getElementById("query-template-select").value;
     if (!tid) return alert("请先选择模板");
-    window.open(`/api/exports/continuous/${tid}`, "_blank");
+    try {
+      const resp = await apiFetch(`/api/exports/continuous/${encodeURIComponent(tid)}`);
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "continuous_ledger.xlsx";
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      alert(err.message);
+    }
   });
 
   document.getElementById("export-filtered-btn").addEventListener("click", async () => {

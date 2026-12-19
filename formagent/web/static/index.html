@@ -84,18 +84,18 @@
           </div>
 
           <h3>表头字段映射</h3>
-          <div id="tpl-header-bindings"></div>
+          <div id="tpl-header-bindings" class="bindings-scroll"></div>
           <button id="add-header-binding-btn" class="btn btn-secondary btn-sm" type="button">+ 新增表头字段</button>
 
           <h3>明细列映射</h3>
-          <div id="tpl-detail-bindings"></div>
+          <div id="tpl-detail-bindings" class="bindings-scroll"></div>
           <button id="add-detail-binding-btn" class="btn btn-secondary btn-sm" type="button">+ 新增明细列</button>
 
           <hr />
           <h2>步骤 3：试填样例与保存不可变新版本</h2>
           <div class="actions">
             <button id="tpl-preview-render-btn" class="btn btn-secondary" type="button">试填样例并生成副本</button>
-            <a id="tpl-preview-download-link" class="btn btn-link hidden" target="_blank" rel="noopener">下载试填副本</a>
+            <a id="tpl-preview-download-link" class="btn btn-link hidden" download>下载试填副本</a>
             <button id="tpl-save-version-btn" class="btn btn-primary" type="button">保存为新版本</button>
           </div>
           <div id="tpl-save-status" class="status-msg"></div>
@@ -127,8 +127,9 @@
         <div class="card">
           <h2>待确认草稿（手改优先锁保护）</h2>
           <div id="entry-header-editor"></div>
-          <h3>明细表（可直接编辑与增删行）</h3>
-          <div id="entry-items-editor" class="table-wrap"></div>
+          <h3>明细表（当前 <strong id="entry-row-count">0</strong> 行 / 上限 <strong id="entry-max-rows-label">不限</strong>）<span id="entry-capacity-warning" class="cap-badge hidden">已超限，提交将拦截并保留草稿</span></h3>
+          <p id="entry-scroll-hint" class="muted hidden">明细较多，可向下滚动表格查看全部行。</p>
+          <div id="entry-items-editor" class="table-wrap items-scroll-visible"></div>
           <button id="entry-add-row-btn" class="btn btn-secondary btn-sm" type="button">+ 增加一行明细</button>
 
           <div class="summary-bar">
@@ -138,7 +139,7 @@
 
           <div class="actions">
             <button id="entry-commit-btn" class="btn btn-primary" type="button">确认生成并入库</button>
-            <a id="entry-download-link" class="btn btn-link hidden" target="_blank" rel="noopener">下载原格式文件</a>
+            <a id="entry-download-link" class="btn btn-link hidden" download>下载原格式文件</a>
           </div>
           <div id="entry-commit-status" class="status-msg"></div>
         </div>

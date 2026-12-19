@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import shutil  # 保存上传文件流至临时目录
 import tempfile  # 创建安全临时上传文件
+import threading  # 同幂等键进程内并发串行锁
 from contextlib import asynccontextmanager  # FastAPI 生命周期管理
 from dataclasses import replace  # 内存更新可选模型运行期配置
 from pathlib import Path  # 安全路径处理
@@ -60,6 +61,8 @@ from formagent.templates.exporter import (  # 连续台账与筛选导出
 )
 from formagent.templates.renderer import (  # 保真回填与文件校验
     CapacityExceededError,
+    MixedUnitFormulaError,
+    check_mixed_unit_formula_risk,
     render_formal_record,
     render_preview_copy,
     verify_generated_file,
@@ -124,6 +127,27 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
     """
     # 使用可变容器持有运行期状态，避免模块级全局变量污染
     state: dict[str, Any] = {}
+    # 按 idempotency_key 粒度的并发锁表，防止同键并发请求互相覆写或触发 WinError 32
+    idem_locks_guard = threading.Lock()
+    idem_locks: dict[str, threading.Lock] = {}
+
+    def _get_idem_lock(key: str) -> threading.Lock:
+        """
+        获取或创建指定幂等键对应的进程内互斥锁，保证同键提交严格串行化。
+
+        参数：
+            key: 客户端幂等提交标识。
+
+        返回值：
+            threading.Lock 实例。
+        """
+        with idem_locks_guard:
+            lock = idem_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                idem_locks[key] = lock
+            return lock
+
     init_settings = load_settings(data_dir_override=data_dir_override)
 
     @asynccontextmanager
@@ -194,13 +218,16 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
 
     @app.post("/api/llm-config")
     def update_runtime_llm_config(req: _RuntimeLlmConfigReq) -> dict[str, Any]:
-        """在内存中更新可选兼容模型开关与配置（绝不写入磁盘）。"""
+        """在内存中更新可选兼容模型开关与配置（绝不写入磁盘；关闭且未传新 Key 时同步清空内存密钥）。"""
         cur: Settings = state["settings"]
+        incoming_key = req.llm_api_key.strip()
+        # 关闭模型且未显式传入新密钥时，主动清空内存残留密钥保障卫生
+        next_key = "" if (not req.llm_enabled and not incoming_key) else (incoming_key or cur.llm_api_key)
         updated = replace(
             cur,
             llm_enabled=req.llm_enabled,
             llm_base_url=req.llm_base_url.strip().rstrip("/"),
-            llm_api_key=req.llm_api_key.strip() or cur.llm_api_key,
+            llm_api_key=next_key,
             llm_model=req.llm_model.strip(),
         )
         state["settings"] = updated
@@ -237,7 +264,7 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         orig_path = _ensure_under_dir(Path(req.archived_path), s.templates_dir)
         try:
             out_path = render_preview_copy(orig_path, s.preview_dir, req.spec, req.header, req.items)
-        except CapacityExceededError as exc:
+        except (CapacityExceededError, MixedUnitFormulaError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"试填失败：{exc}") from exc
@@ -245,11 +272,11 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
 
     @app.get("/api/templates/preview-file/{filename}")
     def api_download_preview_file(filename: str) -> FileResponse:
-        """下载模板试填预览副本。"""
+        """下载模板试填预览副本（显式 attachment 触发原生下载）。"""
         s: Settings = state["settings"]
         safe = sanitize_filename(filename)
         file_path = _ensure_under_dir(s.preview_dir / safe, s.preview_dir)
-        return FileResponse(path=str(file_path), filename=file_path.name)
+        return FileResponse(path=str(file_path), filename=file_path.name, content_disposition_type="attachment")
 
     @app.post("/api/templates/save")
     def api_save_template(
@@ -353,55 +380,66 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
                     detail=str(CapacityExceededError(len(req.draft.items), spec.detail_table.max_rows)),
                 )
 
-        # Step 1: 写入 pending_render 或直接重放已 committed 幂等结果
-        prep = repo.prepare_pending_record(
-            idempotency_key=req.idempotency_key,
-            draft=req.draft,
-            spec=spec,
-            source_type=req.source_type,
-            extractor_mode=req.extractor_mode,
-        )
-        if prep["action"] == "replay":
-            # 命中历史已确认记录，直接幂等重放，绝不重复出表或入账
+        # 通用混合单位误加公式前置拦截：必须在 Step 1 入库之前完成，确保数据库与文件零新增
+        try:
+            check_mixed_unit_formula_risk(orig_template_path, spec, req.draft.items)
+        except MixedUnitFormulaError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        # 同一幂等键在进程内严格串行执行 Step 1-3，杜绝并发 3 次同键竞争出表或覆写状态
+        with _get_idem_lock(req.idempotency_key):
+            # Step 1: 写入 pending_render 或直接重放已 committed 幂等结果
+            prep = repo.prepare_pending_record(
+                idempotency_key=req.idempotency_key,
+                draft=req.draft,
+                spec=spec,
+                source_type=req.source_type,
+                extractor_mode=req.extractor_mode,
+            )
+            if prep["action"] == "replay":
+                # 命中历史已确认记录，直接幂等重放，绝不重复出表或入账
+                return CommitRecordResponse(
+                    record_id=prep["record_id"],
+                    seq_no=prep["seq_no"],
+                    status="committed",
+                    replayed=True,
+                    generated_file_path=prep["generated_file_path"],
+                    computed_total_amount=prep["computed_total_amount"],
+                    missing_price_count=prep["missing_price_count"],
+                    message="检测到重复提交（幂等命中），已直接返回原单据记录。",
+                )
+
+            rec_id = prep["record_id"]
+            # Step 2: 事务外渲染临时副本并回读校验，通过后原子替换落盘
+            try:
+                out_path = render_formal_record(
+                    orig_template_path=orig_template_path,
+                    generated_dir=s.generated_dir,
+                    record_id=rec_id,
+                    spec=spec,
+                    header=req.draft.header,
+                    items=req.draft.items,
+                )
+            except (CapacityExceededError, MixedUnitFormulaError) as exc:
+                repo.mark_record_failed(rec_id, str(exc))
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            except Exception as exc:
+                # 渲染或回读失败时将占位记录标记为 failed，保留草稿供同一幂等键重试
+                repo.mark_record_failed(rec_id, str(exc))
+                raise HTTPException(status_code=500, detail=f"出表失败（草稿已保留可重试）：{exc}") from exc
+
+            # Step 3: 推进状态为 committed 并刷新读缓存版本号
+            repo.finalize_committed_record(rec_id, str(out_path))
             return CommitRecordResponse(
-                record_id=prep["record_id"],
+                record_id=rec_id,
                 seq_no=prep["seq_no"],
                 status="committed",
-                replayed=True,
-                generated_file_path=prep["generated_file_path"],
+                replayed=False,
+                generated_file_path=str(out_path),
                 computed_total_amount=prep["computed_total_amount"],
                 missing_price_count=prep["missing_price_count"],
-                message="检测到重复提交（幂等命中），已直接返回原单据记录。",
+                message="已正式确认入库并生成原格式文件。",
             )
-
-        rec_id = prep["record_id"]
-        # Step 2: 事务外渲染临时副本并回读校验，通过后原子替换落盘
-        try:
-            out_path = render_formal_record(
-                orig_template_path=orig_template_path,
-                generated_dir=s.generated_dir,
-                record_id=rec_id,
-                spec=spec,
-                header=req.draft.header,
-                items=req.draft.items,
-            )
-        except Exception as exc:
-            # 渲染或回读失败时将占位记录标记为 failed，保留草稿供同一幂等键重试
-            repo.mark_record_failed(rec_id, str(exc))
-            raise HTTPException(status_code=500, detail=f"出表失败（草稿已保留可重试）：{exc}") from exc
-
-        # Step 3: 推进状态为 committed 并刷新读缓存版本号
-        repo.finalize_committed_record(rec_id, str(out_path))
-        return CommitRecordResponse(
-            record_id=rec_id,
-            seq_no=prep["seq_no"],
-            status="committed",
-            replayed=False,
-            generated_file_path=str(out_path),
-            computed_total_amount=prep["computed_total_amount"],
-            missing_price_count=prep["missing_price_count"],
-            message="已正式确认入库并生成原格式文件。",
-        )
 
     # ---------- 3.4 台账查询、原单追溯与三种导出接口 ----------
     @app.post("/api/query")
@@ -435,7 +473,7 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         if not detail.get("generated_file_path"):
             raise HTTPException(status_code=404, detail="该单据暂无关联的可下载文件。")
         file_path = _ensure_under_dir(Path(detail["generated_file_path"]), s.data_dir)
-        return FileResponse(path=str(file_path), filename=file_path.name)
+        return FileResponse(path=str(file_path), filename=file_path.name, content_disposition_type="attachment")
 
     @app.get("/api/exports/continuous/{template_id}")
     def api_export_continuous(template_id: str) -> FileResponse:
@@ -459,7 +497,7 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
             spec=tpl_info["spec"],
             full_records=full_details,
         )
-        return FileResponse(path=str(out_path), filename=out_path.name)
+        return FileResponse(path=str(out_path), filename=out_path.name, content_disposition_type="attachment")
 
     @app.post("/api/exports/filtered")
     def api_export_filtered(req: QuerySpec) -> FileResponse:
@@ -478,7 +516,7 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
             spec=tpl_info["spec"],
             query_result=q_res,
         )
-        return FileResponse(path=str(out_path), filename=out_path.name)
+        return FileResponse(path=str(out_path), filename=out_path.name, content_disposition_type="attachment")
 
     # ---------- 3.5 旧 Excel 续记接口 ----------
     @app.post("/api/legacy/preview")

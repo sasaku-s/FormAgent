@@ -342,12 +342,65 @@ th {
   border-color: #06b6d4;
 }
 
+.bindings-scroll {
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.binding-header {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 2px 0 4px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 6px;
+}
+
+.binding-header span {
+  text-align: left;
+  white-space: nowrap;
+}
+
 .binding-row {
   display: grid;
-  grid-template-columns: 1.2fr 1fr 0.9fr 0.9fr 0.7fr 0.6fr auto;
+  grid-template-columns: minmax(92px, 1.15fr) minmax(82px, 0.9fr) minmax(72px, 0.8fr) minmax(112px, 1.3fr) 44px 52px 46px;
   gap: 6px;
   margin-bottom: 6px;
   align-items: center;
+  min-width: 560px;
+}
+
+.binding-row.binding-row-header {
+  grid-template-columns: minmax(96px, 1.2fr) minmax(88px, 1fr) minmax(72px, 0.8fr) minmax(116px, 1.35fr) 46px 46px;
+  min-width: 520px;
+}
+
+.binding-row input[type="checkbox"] {
+  justify-self: center;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+}
+
+.binding-header span.chk-col {
+  text-align: center;
+}
+
+.cap-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 2px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #b91c1c;
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+  border-radius: 999px;
+}
+
+.items-scroll-visible {
+  scrollbar-gutter: stable;
+  overflow-y: auto;
 }
 
 .status-msg {

@@ -166,6 +166,59 @@ def _extract_typed_values(val: Any, field_type: str) -> tuple[str | None, float 
     return (text, None, None)
 
 
+# ==================== 【块 2.5】模板规格单值语义角色唯一性校验 ====================
+# 表头与明细中各自禁止重复绑定的单值语义角色及其中文名
+_UNIQUE_HEADER_ROLES = {
+    "subject": "核心对象",
+    "date": "业务日期",
+    "business_key": "业务编码",
+}
+_UNIQUE_DETAIL_ROLES = {
+    "material_or_item": "品名/科目",
+    "quantity": "数量",
+    "unit": "单位",
+    "unit_price": "单价",
+    "amount": "金额",
+    "business_key": "业务编码",
+}
+
+
+def validate_template_spec(spec: TemplateSpec) -> None:
+    """
+    校验模板绑定规格的单值语义角色唯一性，防止歧义角色入库。
+
+    参数：
+        spec: 待保存的模板绑定规格。
+
+    返回值：
+        None（发现重复单值角色时直接抛出 ValueError）。
+    """
+    # 校验表头单值角色唯一性
+    hdr_role_map: dict[str, list[str]] = {}
+    for hf in spec.header_fields:
+        if hf.semantic_role in _UNIQUE_HEADER_ROLES:
+            hdr_role_map.setdefault(hf.semantic_role, []).append(hf.label)
+    for role, labels in hdr_role_map.items():
+        if len(labels) > 1:
+            role_cn = _UNIQUE_HEADER_ROLES[role]
+            raise ValueError(
+                f"表头语义角色冲突：「{role_cn}」被多个字段重复绑定（{'、'.join(labels)}），请仅保留一个。"
+            )
+
+    # 校验明细列单值角色唯一性
+    if spec.detail_table.enabled:
+        det_role_map: dict[str, list[str]] = {}
+        for col in spec.detail_table.columns:
+            if col.semantic_role in _UNIQUE_DETAIL_ROLES:
+                det_role_map.setdefault(col.semantic_role, []).append(col.label)
+        for role, labels in det_role_map.items():
+            if len(labels) > 1:
+                role_cn = _UNIQUE_DETAIL_ROLES[role]
+                raise ValueError(
+                    f"明细语义角色冲突：「{role_cn}」被多个列重复绑定（{'、'.join(labels)}），请仅保留一个。"
+                )
+
+
 # ==================== 【块 3】FormRepository 核心仓储类 ====================
 class FormRepository:
     """
@@ -242,6 +295,8 @@ class FormRepository:
         返回值：
             包含 template_id、version_id、version_no 与 schema_compatibility_key 的字典。
         """
+        # 写库前先校验单值语义角色无冲突，避免歧义绑定落库
+        validate_template_spec(spec)
         # 生成当前 UTC 时间戳用于版本创建时间记录
         now = utc_now_iso()
         # 计算本次模板绑定规格的统计口径兼容性指纹

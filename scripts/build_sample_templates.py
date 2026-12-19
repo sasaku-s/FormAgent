@@ -81,12 +81,83 @@ def build_material_entry_xlsx(out_dir: Path) -> Path:
         f_cell = ws.cell(row=r, column=7, value=f'=IF(AND(E{r}<>"",F{r}<>""),E{r}*F{r},"")')
         f_cell.border = border
 
-    # 第 15 行为底部合计公式区
+    # 第 15 行为底部合计公式区（故意保留 E15=SUM(E7:E14) 作为同单位合法/混合单位拦截反例）
     ws.cell(row=15, column=1, value="合计").font = Font(bold=True)
     ws.cell(row=15, column=5, value="=SUM(E7:E14)").font = Font(bold=True)
     ws.cell(row=15, column=7, value="=SUM(G7:G14)").font = Font(bold=True)
 
+    # 设置合理默认列宽，防止 WPS/Excel 导出 PDF 或打印时文字贴边截断
+    for col_letter, width in {"A": 8, "B": 18, "C": 14, "D": 10, "E": 12, "F": 13, "G": 15}.items():
+        ws.column_dimensions[col_letter].width = width
+
     target = out_dir / "material_entry_v1.xlsx"
+    wb.save(target)
+    wb.close()
+    return target
+
+
+# ==================== 【块 2.5】样表 1B：混合单位安全版材料进场单 (.xlsx) ====================
+def build_material_entry_mixed_safe_xlsx(out_dir: Path) -> Path:
+    """
+    生成虚构的「混合单位安全版」材料进场单：
+    保留全部合并区、8 行容量与 G 列金额公式，但 E15 不写数量无条件 SUM（改为「分单位见明细」），
+    供 A6 安全混合单位对照与第二阶段 B1–B8 全流程验收使用。
+
+    参数：
+        out_dir: 样表输出目录。
+
+    返回值：
+        生成的 material_entry_mixed_safe_v1.xlsx 路径。
+    """
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "进场单"
+
+    thin = Side(style="thin", color="333333")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    # 合并主标题与表头填报区
+    ws.merge_cells("A1:G1")
+    ws["A1"] = "施工材料进场验收单（虚构样表·混合单位安全版）"
+    ws["A1"].font = Font(size=14, bold=True)
+    ws["A1"].alignment = Alignment(horizontal="center", vertical="center")
+
+    ws["A2"] = "项目名称："
+    ws.merge_cells("B2:D2")
+    ws["E2"] = "进场日期："
+    ws.merge_cells("F2:G2")
+    ws["A3"] = "供应商："
+    ws.merge_cells("B3:D3")
+    ws["E3"] = "验收人："
+    ws.merge_cells("F3:G3")
+
+    headers = ["序号", "材料名称", "规格型号", "单位", "数量", "单价(元)", "金额(元)"]
+    for c_idx, title in enumerate(headers, start=1):
+        cell = ws.cell(row=6, column=c_idx, value=title)
+        cell.font = Font(bold=True)
+        cell.border = border
+        cell.alignment = Alignment(horizontal="center")
+
+    # 预留 8 行明细区，保留 G 列行内金额公式
+    for offset in range(8):
+        r = 7 + offset
+        ws.cell(row=r, column=1, value=offset + 1).border = border
+        for c in range(2, 7):
+            ws.cell(row=r, column=c, value=None).border = border
+        f_cell = ws.cell(row=r, column=7, value=f'=IF(AND(E{r}<>"",F{r}<>""),E{r}*F{r},"")')
+        f_cell.border = border
+
+    # 底部合计行：金额列合法求和，数量列写明「分单位见明细」，杜绝吨与方混加
+    ws.cell(row=15, column=1, value="合计").font = Font(bold=True)
+    ws.cell(row=15, column=5, value="分单位见明细").font = Font(bold=True)
+    ws.cell(row=15, column=5).alignment = Alignment(horizontal="center")
+    ws.cell(row=15, column=7, value="=SUM(G7:G14)").font = Font(bold=True)
+
+    # 设置合理列宽，保证 WPS 打印/PDF 清晰无截断
+    for col_letter, width in {"A": 8, "B": 18, "C": 14, "D": 10, "E": 16, "F": 13, "G": 15}.items():
+        ws.column_dimensions[col_letter].width = width
+
+    target = out_dir / "material_entry_mixed_safe_v1.xlsx"
     wb.save(target)
     wb.close()
     return target
@@ -118,6 +189,40 @@ def build_material_entry_docx(out_dir: Path) -> Path:
         tbl.rows[1].cells[idx].text = ""
 
     target = out_dir / "material_entry_v1.docx"
+    doc.save(str(target))
+    return target
+
+
+# ==================== 【块 3.5】样表 2B：含表尾合计/签字行的 Word 材料单 (.docx) ====================
+def build_material_entry_with_footer_docx(out_dir: Path) -> Path:
+    """
+    生成含表尾合计与签字确认行的虚构 Word 材料进场单模板，
+    用于完整验证 _render_docx 使用 addnext 扩行时不会误删表尾行。
+
+    参数：
+        out_dir: 样表输出目录。
+
+    返回值：
+        生成的 material_entry_with_footer_v1.docx 路径。
+    """
+    doc = Document()
+    doc.add_heading("施工材料进场验收单（虚构样表·含表尾）", level=1)
+    doc.add_paragraph("项目名称：{{project_name}}    进场日期：{{entry_date}}")
+    doc.add_paragraph("供应商：{{supplier}}    验收人：{{inspector}}")
+
+    # 3 行表格：Row 0 表头、Row 1 空样例行、Row 2 表尾合计与签字行
+    tbl = doc.add_table(rows=3, cols=6)
+    tbl.style = "Table Grid"
+    titles = ["材料名称", "规格", "单位", "数量", "单价", "金额"]
+    for idx, t in enumerate(titles):
+        tbl.rows[0].cells[idx].text = t
+    for idx in range(6):
+        tbl.rows[1].cells[idx].text = ""
+    # 表尾行：合并前 3 列写「合计（金额见明细）」，后 3 列写「签字确认：」
+    tbl.rows[2].cells[0].merge(tbl.rows[2].cells[2]).text = "合计（金额见明细）"
+    tbl.rows[2].cells[3].merge(tbl.rows[2].cells[5]).text = "签字确认："
+
+    target = out_dir / "material_entry_with_footer_v1.docx"
     doc.save(str(target))
     return target
 
@@ -156,6 +261,10 @@ def build_expense_reimbursement_xlsx(out_dir: Path) -> Path:
 
     ws.cell(row=13, column=1, value="合计").font = Font(bold=True)
     ws.cell(row=13, column=5, value="=SUM(E7:E12)").font = Font(bold=True)
+
+    # 设置合理列宽，防止 B2/B3/C7 在 WPS 导出 PDF 或打印时文字截断
+    for col_letter, width in {"A": 13, "B": 20, "C": 22, "D": 18, "E": 16}.items():
+        ws.column_dimensions[col_letter].width = width
 
     target = out_dir / "expense_reimbursement_v1.xlsx"
     wb.save(target)
@@ -230,7 +339,9 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     files = [
         build_material_entry_xlsx(out_dir),
+        build_material_entry_mixed_safe_xlsx(out_dir),
         build_material_entry_docx(out_dir),
+        build_material_entry_with_footer_docx(out_dir),
         build_expense_reimbursement_xlsx(out_dir),
         build_legacy_ledger_100_xlsx(out_dir),
     ]
