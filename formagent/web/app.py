@@ -195,7 +195,11 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         index_file = _STATIC_DIR / "index.html"
         if not index_file.exists():
             return HTMLResponse("<h1>FormAgent</h1><p>静态前端资源未找到。</p>", status_code=404)
-        return HTMLResponse(index_file.read_text(encoding="utf-8"))
+        # 首页响应显式禁用缓存，避免前端改版后浏览器继续读取旧版静态页面
+        return HTMLResponse(
+            index_file.read_text(encoding="utf-8"),
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
 
     @app.get("/api/status")
     def get_status() -> dict[str, Any]:
