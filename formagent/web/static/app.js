@@ -566,8 +566,11 @@
       else if (amt !== null) { total += amt; hasAmt = true; }
 
       if (qty !== null && qtyKey) {
-        const uk = unitKey ? (String(row[unitKey] || "").trim() || "未标单位") : "未标单位";
-        unitMap[uk] = Math.round(((unitMap[uk] || 0) + qty) * 10000) / 10000;
+        const qColObj = (spec.detail_table?.columns || []).find((c) => c.field_key === qtyKey);
+        if (unitKey || (qColObj && qColObj.unit)) {
+          const uk = unitKey ? (String(row[unitKey] || "").trim() || (qColObj?.unit || "未标单位")) : (qColObj?.unit || "未标单位");
+          unitMap[uk] = Math.round(((unitMap[uk] || 0) + qty) * 10000) / 10000;
+        }
       }
     });
 
@@ -809,13 +812,13 @@
 
     // 汇总条
     const localTotals = recomputeCardTotalsLocal(draft, spec);
-    const unitsTxt = (localTotals.units || []).map((u) => `${u.total_quantity} ${u.unit}`).join("、") || "无";
+    const unitsTxt = (localTotals.units || []).map((u) => `${u.total_quantity} ${u.unit}`).join("、");
     const sumBar = document.createElement("div");
     sumBar.className = "summary-bar";
     sumBar.innerHTML = `
       <span>参考总金额：<strong class="num-text">${escapeHtml(localTotals.total !== null ? formatMoney(localTotals.total) : "暂无（缺价不计零）")}</strong></span>
       <span>缺价行数：<strong class="num-text">${escapeHtml(localTotals.missingCnt)}</strong></span>
-      <span>分单位数量：<strong class="num-text">${escapeHtml(unitsTxt)}</strong></span>
+      ${unitsTxt ? `<span>分单位数量：<strong class="num-text">${escapeHtml(unitsTxt)}</strong></span>` : ""}
     `;
     card.appendChild(sumBar);
 
@@ -1063,7 +1066,9 @@
   function autoResizeInput() {
     const ta = document.getElementById("chat-input");
     ta.style.height = "auto";
-    ta.style.height = Math.min(ta.scrollHeight, 150) + "px";
+    const nextH = Math.min(ta.scrollHeight, 150);
+    ta.style.height = nextH + "px";
+    ta.style.overflowY = ta.scrollHeight > 150 ? "auto" : "hidden";
   }
 
   async function submitInputBox() {

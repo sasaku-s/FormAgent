@@ -47,12 +47,14 @@ def _new_idem_key() -> str:
 
 
 def _compute_unit_summary(draft: DraftPayload, spec: Any) -> list[dict[str, Any]]:
-    """按计量单位汇总草稿明细数量（绝不把吨与方相加）。"""
-    role_col = {c.semantic_role: c.field_key for c in spec.detail_table.columns if c.semantic_role != "none"}
-    q_key = role_col.get("quantity")
-    u_key = role_col.get("unit")
-    if not q_key:
+    """按计量单位汇总草稿明细数量（无单位列且无固定单位时跳过，避免出现「未标单位」干扰）。"""
+    role_col = {c.semantic_role: c for c in spec.detail_table.columns if c.semantic_role != "none"}
+    q_col = role_col.get("quantity")
+    u_col = role_col.get("unit")
+    if not q_col or (not u_col and not q_col.unit):
         return []
+    q_key = q_col.field_key
+    u_key = u_col.field_key if u_col else None
     agg: dict[str, float] = {}
     for row in draft.items:
         raw_q = row.get(q_key)
@@ -62,7 +64,7 @@ def _compute_unit_summary(draft: DraftPayload, spec: Any) -> list[dict[str, Any]
             qf = float(str(raw_q).replace(",", "").strip())
         except ValueError:
             continue
-        uk = str(row.get(u_key) or "").strip() or "未标单位" if u_key else "未标单位"
+        uk = (str(row.get(u_key) or "").strip() or (q_col.unit or "未标单位")) if u_key else (q_col.unit or "未标单位")
         agg[uk] = round(agg.get(uk, 0.0) + qf, 4)
     return [{"unit": u, "total_quantity": q} for u, q in agg.items()]
 

@@ -808,6 +808,7 @@ input[type="date"] {
   padding: 5px 0;
   max-height: 150px;
   resize: none;
+  overflow-y: hidden;
   font-size: 14px;
   line-height: 1.5;
   background: transparent;
@@ -1178,6 +1179,7 @@ th { background: #f8fafc; color: var(--text-secondary); font-weight: 600; positi
     left: 12px;
     right: 12px;
     max-width: none;
+    z-index: 38;
   }
   .btn {
     min-height: 40px;
