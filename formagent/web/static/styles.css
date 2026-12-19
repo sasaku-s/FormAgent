@@ -330,16 +330,16 @@ input[type="date"] {
   margin: 0;
 }
 
-/* ==================== 右上角非阻断 Toast ==================== */
+/* ==================== 右上角非阻断 Toast（桌面右上限叠 2 条，手机底部不遮挡导航） ==================== */
 .toast-container {
   position: fixed;
-  top: 70px;
+  top: 68px;
   right: 18px;
   z-index: 90;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-width: min(390px, calc(100vw - 24px));
+  max-width: min(360px, calc(100vw - 24px));
   pointer-events: none;
 }
 
@@ -597,7 +597,18 @@ textarea {
   gap: 10px 14px;
 }
 
-.inline-form,
+.inline-form {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: nowrap;
+}
+
+.inline-form input[type="number"] {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
 .file-action-row {
   display: flex;
   gap: 8px;
@@ -1113,28 +1124,28 @@ th {
 }
 
 .col-wide {
-  min-width: 126px;
+  min-width: 108px;
 }
 
 .col-spec {
-  min-width: 96px;
-}
-
-.col-compact {
-  min-width: 68px;
-}
-
-.col-num {
   min-width: 82px;
 }
 
+.col-compact {
+  min-width: 56px;
+}
+
+.col-num {
+  min-width: 72px;
+}
+
 .col-amt {
-  min-width: 90px;
+  min-width: 78px;
   background: #f8fafc;
 }
 
 .col-op {
-  width: 60px;
+  width: 54px;
   text-align: center;
 }
 
@@ -1406,8 +1417,19 @@ th {
   }
 
   .popover {
-    right: auto;
-    left: 0;
-    width: min(310px, calc(100vw - 24px));
+    position: fixed;
+    top: 104px;
+    left: 12px;
+    right: 12px;
+    width: auto;
+    max-width: none;
+  }
+
+  .toast-container {
+    top: auto;
+    bottom: 14px;
+    left: 12px;
+    right: 12px;
+    max-width: none;
   }
 }

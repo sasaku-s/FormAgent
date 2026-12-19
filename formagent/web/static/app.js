@@ -83,17 +83,29 @@
       .replace(/'/g, "&#39;");
   }
 
-  // 在右上角显示非阻断 Toast 提示条（替代 window.alert）
-  function showToast(message, type = "info", durationMs = 4500) {
+  // 在右上角显示非阻断 Toast 提示条（替代 window.alert，最多同时保留 2 条避免遮挡表单）
+  function showToast(message, type = "info", durationMs = 3000) {
     const container = document.getElementById("toast-container");
     if (!container) return;
+    const text = String(message || "");
+
+    // 同一文案去重并置顶刷新，防止连点重复刷屏
+    Array.from(container.querySelectorAll(".toast")).forEach((existing) => {
+      if (existing.dataset.msg === text) existing.remove();
+    });
+    // 严格限制同时最多展示 2 条，避免遮挡右上角字段与导航栏
+    while (container.children.length >= 2) {
+      container.firstElementChild.remove();
+    }
+
     const toast = document.createElement("div");
     toast.className = `toast toast-${type}`;
+    toast.dataset.msg = text;
     toast.setAttribute("role", type === "error" ? "alert" : "status");
 
     const msgEl = document.createElement("span");
     msgEl.className = "toast-msg";
-    msgEl.textContent = String(message || "");
+    msgEl.textContent = text;
 
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
@@ -108,7 +120,7 @@
     if (durationMs > 0) {
       window.setTimeout(() => {
         if (toast.isConnected) toast.remove();
-      }, durationMs);
+      }, type === "error" ? Math.max(durationMs, 4200) : durationMs);
     }
   }
 
@@ -1207,9 +1219,10 @@
       });
 
       const dlUrl = `/api/records/${encodeURIComponent(res.record_id)}/download`;
+      // 成功卡片内已有醒目主下载按钮，隐藏上方重复下载链接避免视觉冗余
       const dl = document.getElementById("entry-download-link");
       dl.href = dlUrl;
-      dl.classList.remove("hidden");
+      dl.classList.add("hidden");
 
       // 填充翠绿成功结果卡片
       document.getElementById("entry-success-title").textContent = res.message || "已正式确认入库并生成原格式文件";
