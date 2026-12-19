@@ -3,381 +3,306 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>FormAgent · 智能表单与台账工作台</title>
-  <!-- 附加版本号防止改版后浏览器命中旧样式或脚本缓存 -->
-  <link rel="stylesheet" href="/static/styles.css?v=20261219b" />
+  <title>FormAgent · 智能表单与台账对话工作台</title>
+  <!-- 附加版本号防止浏览器命中旧静态资源缓存 -->
+  <link rel="stylesheet" href="/static/styles.css?v=20261219v2" />
 </head>
 <body>
-  <!-- 顶部浅色粘性工作栏：左侧品牌标识、中间主导航、右侧运行状态与配置入口 -->
-  <header class="topbar">
-    <div class="topbar-inner">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="4" y="3" width="16" height="18" rx="3"></rect>
-            <line x1="8" y1="8" x2="16" y2="8"></line>
-            <line x1="8" y1="12" x2="16" y2="12"></line>
-            <line x1="8" y1="16" x2="12.5" y2="16"></line>
-          </svg>
-        </span>
-        <div class="brand-text">
-          <h1>FormAgent</h1>
-          <span class="subtitle">智能表单与台账工作台</span>
+  <div class="app-shell">
+    <!-- 移动端侧栏遮罩 -->
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden" aria-hidden="true"></div>
+
+    <!-- 左侧会话与管理导航栏（桌面固定可折叠，手机为滑出抽屉） -->
+    <aside id="sidebar" class="sidebar" aria-label="对话历史与管理导航">
+      <div class="sidebar-top">
+        <div class="sidebar-brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="4" y="3" width="16" height="18" rx="3"></rect>
+              <line x1="8" y1="8" x2="16" y2="8"></line>
+              <line x1="8" y1="12" x2="16" y2="12"></line>
+              <line x1="8" y1="16" x2="12.5" y2="16"></line>
+            </svg>
+          </span>
+          <span class="brand-name">FormAgent</span>
         </div>
+        <button id="collapse-sidebar-btn" class="icon-btn" type="button" title="收起侧栏" aria-label="收起侧栏">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"></polyline></svg>
+        </button>
       </div>
 
-      <!-- 主导航三入口：默认激活智能填表，支持键盘左右方向键切换 -->
-      <nav class="tabs" role="tablist" aria-label="主功能导航">
-        <button id="tab-btn-entry" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-entry" data-tab="entry" type="button">智能填表</button>
-        <button id="tab-btn-ledger" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-ledger" data-tab="ledger" type="button">台账与续记</button>
-        <button id="tab-btn-templates" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-templates" data-tab="templates" type="button">模板中心</button>
-      </nav>
+      <button id="new-chat-btn" class="btn btn-primary sidebar-new-btn" type="button">+ 新建对话</button>
 
-      <!-- 右侧精炼状态胶囊与轻弹层开关 -->
-      <div class="status-group">
-        <span id="mode-badge" class="status-pill status-pill-offline" title="当前仅在本机运行，业务数据不外发">
-          <span class="status-dot" aria-hidden="true"></span>
-          <span id="mode-badge-text">本地离线 · 数据不出本机</span>
-        </span>
-        <div class="popover-anchor">
-          <button id="toggle-runtime-info-btn" class="btn btn-ghost btn-sm" type="button" aria-expanded="false" aria-controls="runtime-info-popover">运行信息</button>
-          <div id="runtime-info-popover" class="popover hidden" role="dialog" aria-label="运行环境信息">
-            <div class="popover-title">本机运行信息</div>
-            <dl class="info-list">
-              <div><dt>运行模式</dt><dd id="info-mode">本地离线模式</dd></div>
-              <div><dt>项目时区</dt><dd id="info-timezone" class="num-text">加载中...</dd></div>
-              <div><dt>数据存放路径</dt><dd id="info-data-dir" class="path-text">加载中...</dd></div>
-              <div><dt>同步序号</dt><dd id="info-sync-seq" class="num-text">-</dd></div>
-            </dl>
-          </div>
+      <div class="sidebar-section-title">历史对话</div>
+      <div id="session-list" class="session-list" role="list"></div>
+
+      <!-- 底部管理入口：完整保留台账续记、模板中心与模型设置 -->
+      <div class="sidebar-footer">
+        <button id="nav-chat-btn" class="sidebar-nav-btn active" data-view="chat" type="button">对话工作台</button>
+        <button id="nav-ledger-btn" class="sidebar-nav-btn" data-view="ledger" type="button">台账与续记</button>
+        <button id="nav-templates-btn" class="sidebar-nav-btn" data-view="templates" type="button">模板中心</button>
+        <button id="open-llm-drawer-btn" class="sidebar-mode-btn" type="button">
+          <span id="sidebar-mode-dot" class="status-dot dot-offline"></span>
+          <span id="sidebar-mode-label">本地离线 · 模型配置</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- 右侧主工作区 -->
+    <div class="main-area">
+      <!-- 简洁顶部栏 -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="toggle-sidebar-btn" class="icon-btn" type="button" title="打开/收起侧栏" aria-label="打开或收起侧栏">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
+          </button>
+          <span id="topbar-view-title" class="topbar-title">智能填表与查账对话</span>
+          <span id="mode-badge" class="status-pill status-pill-offline">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="mode-badge-text">离线规则模式</span>
+          </span>
         </div>
-        <button id="toggle-llm-drawer-btn" class="btn btn-secondary btn-sm" type="button" aria-expanded="false" aria-controls="llm-drawer">模型配置</button>
-      </div>
-    </div>
-  </header>
-
-  <!-- 可选 OpenAI 兼容模型配置抽屉（默认关闭，密钥仅内存生效不落盘） -->
-  <section id="llm-drawer" class="drawer hidden" aria-label="兼容模型配置">
-    <div class="drawer-inner">
-      <div class="drawer-head">
-        <div>
-          <h3>可选外部兼容模型配置</h3>
-          <p class="drawer-desc">默认关闭并完全在本机离线运行；开启后仅发送字段定义与本次输入文本，密钥仅驻留内存不落盘。</p>
-        </div>
-        <button id="close-llm-drawer-btn" class="btn btn-ghost btn-sm" type="button">收起 (Esc)</button>
-      </div>
-      <label class="checkbox-line">
-        <input type="checkbox" id="llm-enabled-chk" />
-        <span>显式启用兼容模型提取</span>
-      </label>
-      <div class="grid-3">
-        <label>服务地址（Base URL）<input type="text" id="llm-base-url" placeholder="https://api.openai.com/v1" /></label>
-        <label>模型名称（Model）<input type="text" id="llm-model" placeholder="gpt-4o-mini" /></label>
-        <label>访问密钥（仅内存生效，不回显不落盘）<input type="password" id="llm-api-key" placeholder="sk-..." /></label>
-      </div>
-      <div class="actions">
-        <button id="save-llm-cfg-btn" class="btn btn-primary btn-sm" type="button">应用内存配置</button>
-      </div>
-    </div>
-  </section>
-
-  <!-- 全局右上角非阻断 Toast 提示容器 -->
-  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
-
-  <main class="container">
-    <!-- ==================== 入口 1：智能填表（默认首屏） ==================== -->
-    <section id="tab-entry" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-entry">
-      <div id="entry-feedback" class="feedback-banner hidden" role="status"></div>
-
-      <div class="panel-grid panel-grid-entry">
-        <!-- 左栏：选择模板、一键体验示例与业务描述输入 -->
-        <div class="card">
-          <div class="card-head">
-            <div>
-              <h2>业务描述与智能解析</h2>
-              <p class="card-desc">用自然语言描述业务情况，系统将生成待确认草稿并标注缺项追问。</p>
+        <div class="topbar-right">
+          <button id="back-to-chat-btn" class="btn btn-secondary btn-sm hidden" type="button">← 返回对话</button>
+          <div class="popover-anchor">
+            <button id="toggle-runtime-info-btn" class="btn btn-ghost btn-sm" type="button" aria-expanded="false">运行信息</button>
+            <div id="runtime-info-popover" class="popover hidden" role="dialog" aria-label="运行环境信息">
+              <div class="popover-title">本机运行信息</div>
+              <dl class="info-list">
+                <div><dt>运行模式</dt><dd id="info-mode">本地离线模式</dd></div>
+                <div><dt>项目时区</dt><dd id="info-timezone" class="num-text">Asia/Shanghai</dd></div>
+                <div><dt>数据存放路径</dt><dd id="info-data-dir" class="path-text">加载中...</dd></div>
+                <div><dt>同步序号</dt><dd id="info-sync-seq" class="num-text">-</dd></div>
+              </dl>
             </div>
           </div>
+        </div>
+      </header>
 
-          <label class="field-label" for="entry-template-select">选择台账模板
-            <select id="entry-template-select"></select>
-          </label>
-          <div id="entry-no-template-tip" class="empty-inline hidden">
-            <span>当前还没有可用模板，请先前往模板中心上传并保存。</span>
-            <button id="entry-goto-templates-btn" class="btn btn-secondary btn-sm" type="button">去模板中心</button>
-          </div>
+      <!-- 全局右上角 Toast（桌面最多叠 2 条，手机底部显示） -->
+      <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
 
-          <!-- 一键体验示例（仅调用提取接口生成草稿，绝不自动入账） -->
-          <div class="example-block">
-            <div class="example-head">
-              <span class="example-title">一键体验示例（虚构数据）</span>
-              <span class="example-note">仅填充草稿，不会自动入账</span>
+      <!-- ==================== 视图 1：类 ChatGPT 统一对话工作台（默认首屏） ==================== -->
+      <section id="view-chat" class="view-panel view-chat active">
+        <div id="chat-scroll-area" class="chat-scroll-area">
+          <div id="chat-welcome" class="chat-welcome">
+            <div class="welcome-badge">FormAgent · V2 对话工作台</div>
+            <h1>一句话填表，一句话查账</h1>
+            <p class="welcome-sub">自动识别模板、多轮追问补全、人工确认后再入账。查账仅读取已确认台账，对话删除绝不删账。</p>
+            <div class="welcome-examples">
+              <button class="example-card" data-prompt="2026 年 12 月 16 日工程部李四申请工地差旅报销，高铁往返 2 张 680 元，现场住宿 1 张 320 元。" type="button">
+                <span class="ex-tag">示例四 · 虚构</span>
+                <span class="ex-title">差旅费用报销（完整识别）</span>
+                <span class="ex-desc">高铁往返 2 张 680 元，现场住宿 1 张 320 元</span>
+              </button>
+              <button class="example-card" data-prompt="韩总出差费 5000" type="button">
+                <span class="ex-tag">虚构体验</span>
+                <span class="ex-title">韩总出差费 5000</span>
+                <span class="ex-desc">自动选报销单并追问缺失部门与日期</span>
+              </button>
+              <button class="example-card" data-prompt="12 月 16 日阳光花园二期进了两批料，华东建材供货。螺纹钢 12.5 吨，每吨 3850 元，C30 混凝土 40 方，每方 420 元。" type="button">
+                <span class="ex-tag">虚构体验</span>
+                <span class="ex-title">材料进场（含选表与追问）</span>
+                <span class="ex-desc">同类多模板先澄清，不盲猜不误加单位</span>
+              </button>
+              <button class="example-card" data-prompt="韩总出差费多少" type="button">
+                <span class="ex-tag">只读查账</span>
+                <span class="ex-title">韩总出差费多少</span>
+                <span class="ex-desc">精准查明细并区分未确认草稿与正式台账</span>
+              </button>
             </div>
-            <div class="example-pills">
-              <button class="pill-btn" data-example="material_missing_year" type="button">示例 1：材料进场（含缺项追问）</button>
-              <button class="pill-btn" data-example="material_followup" type="button">示例 2：补齐年份与验收人</button>
-              <button class="pill-btn" data-example="material_missing_price" type="button">示例 3：缺价材料（不计零）</button>
-              <button class="pill-btn" data-example="expense_travel" type="button">示例 4：差旅费用报销</button>
-            </div>
+            <p class="welcome-footnote">以上示例均为虚构数据，点击仅发送消息或生成待确认草稿，不会自动入账。</p>
           </div>
 
-          <label class="field-label" for="entry-user-text">
-            <span class="label-row">
-              <span>描述业务情况（支持相对日期、多条明细、跨轮补充）</span>
-              <kbd class="kbd-hint">Ctrl + Enter</kbd>
-            </span>
-            <textarea id="entry-user-text" rows="6" placeholder="例如：12 月 16 日阳光花园二期进了两批料，华东建材供货。螺纹钢 12.5 吨，每吨 3850 元，C30 混凝土 40 方，每方 420 元。"></textarea>
-          </label>
-
-          <div class="actions">
-            <button id="entry-extract-btn" class="btn btn-primary" type="button">智能解析 / 补充草稿</button>
-            <button id="entry-new-draft-btn" class="btn btn-secondary" type="button">新建空白草稿</button>
-          </div>
-
-          <div id="entry-notices" class="alert-box hidden"></div>
-          <div id="entry-questions" class="question-box hidden"></div>
-          <div id="entry-conflicts" class="conflict-box hidden"></div>
+          <div id="chat-messages" class="chat-messages hidden"></div>
         </div>
 
-        <!-- 右栏：待确认草稿编辑器、手改锁、即时试算与成功结果卡 -->
-        <div class="card">
-          <div class="card-head">
-            <div>
-              <h2>待确认草稿</h2>
-              <p class="card-desc">核对表头与明细无误后再确认入账；手工修改过的单元格会自动加锁保护。</p>
-            </div>
-            <div class="capacity-wrap">
-              <span class="cap-pill">当前 <strong id="entry-row-count" class="num-text">0</strong> 行 / 上限 <strong id="entry-max-rows-label" class="num-text">不限</strong></span>
-              <span id="entry-capacity-warning" class="cap-badge hidden">已超限，提交将拦截并保留草稿</span>
-            </div>
+        <!-- 底部统一输入区 -->
+        <div class="composer-wrap">
+          <div id="active-draft-bar" class="active-draft-bar hidden">
+            <span id="active-draft-bar-text">当前草稿未入账</span>
+            <button id="cancel-active-draft-btn" class="btn-link-danger" type="button">放弃草稿</button>
           </div>
-
-          <div id="entry-header-editor" class="header-editor-grid"></div>
-
-          <div class="section-bar">
-            <h3>明细内容</h3>
-            <button id="entry-add-row-btn" class="btn btn-secondary btn-sm" type="button">+ 新增一行明细</button>
+          <div class="composer-box">
+            <textarea id="chat-input" rows="1" placeholder="描述业务录入（如：韩总出差费 5000），或直接提问查账（如：韩总出差费多少）..."></textarea>
+            <button id="chat-send-btn" class="btn btn-primary composer-send-btn" type="button" aria-label="发送消息">发送</button>
           </div>
-          <p id="entry-scroll-hint" class="muted hidden">明细较多，可上下或左右滑动表格查看全部行与列。</p>
-          <div id="entry-items-editor" class="table-wrap items-scroll-visible"></div>
+          <div class="composer-hint">按 Enter 发送 · Shift + Enter 换行 · 插问查账不会覆盖当前未确认草稿</div>
+        </div>
+      </section>
 
-          <div class="summary-bar">
-            <div class="summary-item">
-              <span class="summary-label">参考总金额</span>
-              <strong id="entry-total-amount" class="summary-value num-text">暂无（缺单价/未配置）</strong>
-            </div>
-            <div class="summary-item">
-              <span class="summary-label">缺价行数</span>
-              <strong id="entry-missing-price-count" class="summary-value num-text">0</strong>
-            </div>
-          </div>
+      <!-- ==================== 视图 2：台账与续记（完整保留既有功能） ==================== -->
+      <section id="view-ledger" class="view-panel view-manage">
+        <div class="manage-container">
+          <div id="ledger-feedback" class="feedback-banner hidden" role="status"></div>
 
-          <div class="actions actions-primary-row">
-            <button id="entry-commit-btn" class="btn btn-primary" type="button">确认入账并生成文件</button>
-            <a id="entry-download-link" class="btn btn-success-outline hidden" download>下载原格式文件</a>
-          </div>
-          <div id="entry-commit-status" class="status-msg hidden"></div>
-
-          <!-- 入账成功翠绿结果卡片 -->
-          <div id="entry-success-card" class="success-card hidden" role="status">
-            <div class="success-card-head">
-              <span class="success-badge">已入账</span>
-              <strong id="entry-success-title">已正式确认入库并生成原格式文件</strong>
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>共享台账查询与导出</h2>
+                <p class="card-desc">网页筛选、对话查账与导出报表共用同一套受控只读查询引擎。</p>
+              </div>
             </div>
-            <div class="success-meta">
-              <span>流水号：<strong id="entry-success-seq" class="num-text">-</strong></span>
-              <span>单据编号：<strong id="entry-success-id" class="num-text">-</strong></span>
-              <span>核定总额：<strong id="entry-success-total" class="num-text">-</strong></span>
-              <span id="entry-success-replay" class="replay-tag hidden">重复提交已防重放</span>
+            <div class="grid-4">
+              <label class="field-label">台账模板<select id="query-template-select"></select></label>
+              <label class="field-label">开始日期<input type="date" id="query-date-from" /></label>
+              <label class="field-label">结束日期<input type="date" id="query-date-to" /></label>
+              <label class="field-label">关键词（项目/品名/供应商）<input type="text" id="query-keyword" placeholder="例如：螺纹钢" /></label>
+            </div>
+            <div class="grid-4">
+              <label class="field-label">数据来源
+                <select id="query-source-type">
+                  <option value="">全部来源</option>
+                  <option value="agent_entry">智能填表</option>
+                  <option value="legacy_import">旧表导入</option>
+                  <option value="manual_revision">人工修订</option>
+                </select>
+              </label>
+              <label class="field-label">筛选字段<select id="query-custom-key"><option value="">全部字段</option></select></label>
+              <label class="field-label">字段包含文本<input type="text" id="query-custom-val" placeholder="输入关键词匹配选中字段" /></label>
+              <label class="field-label">视图模式
+                <select id="query-view-mode">
+                  <option value="records">单据汇总视图（去重）</option>
+                  <option value="line_items">匹配明细视图</option>
+                </select>
+              </label>
             </div>
             <div class="actions">
-              <a id="entry-success-download-btn" class="btn btn-success" download>下载原格式文件</a>
-              <button id="entry-success-goto-ledger-btn" class="btn btn-secondary" type="button">去台账查看</button>
-              <button id="entry-success-next-btn" class="btn btn-ghost" type="button">继续录入下一笔</button>
+              <button id="query-run-btn" class="btn btn-primary" type="button">执行查询</button>
+              <button id="query-clear-btn" class="btn btn-ghost" type="button">清空筛选</button>
+              <button id="export-continuous-btn" class="btn btn-secondary" type="button">下载标准连续台账全量副本 (.xlsx)</button>
+              <button id="export-filtered-btn" class="btn btn-secondary" type="button">下载筛选双 Sheet 报表 (.xlsx)</button>
             </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ==================== 入口 2：台账与续记 ==================== -->
-    <section id="tab-ledger" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-ledger">
-      <div id="ledger-feedback" class="feedback-banner hidden" role="status"></div>
-
-      <!-- 上半区：组合筛选、双视图与导出报表 -->
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2>共享台账查询与导出</h2>
-            <p class="card-desc">网页筛选与导出报表共用同一套受控查询口径，确保数据一致可追溯。</p>
-          </div>
-        </div>
-
-        <div class="grid-4">
-          <label class="field-label">台账模板
-            <select id="query-template-select"></select>
-          </label>
-          <label class="field-label">开始日期
-            <input type="date" id="query-date-from" />
-          </label>
-          <label class="field-label">结束日期
-            <input type="date" id="query-date-to" />
-          </label>
-          <label class="field-label">关键词（项目/品名/供应商）
-            <input type="text" id="query-keyword" placeholder="例如：螺纹钢" />
-          </label>
-        </div>
-
-        <div class="grid-4">
-          <label class="field-label">数据来源
-            <select id="query-source-type">
-              <option value="">全部来源</option>
-              <option value="agent_entry">智能填表</option>
-              <option value="legacy_import">旧表导入</option>
-              <option value="manual_revision">人工修订</option>
-            </select>
-          </label>
-          <label class="field-label">筛选字段
-            <select id="query-custom-key">
-              <option value="">全部字段</option>
-            </select>
-          </label>
-          <label class="field-label">字段包含文本
-            <input type="text" id="query-custom-val" placeholder="输入关键词匹配选中字段" />
-          </label>
-          <label class="field-label">视图模式
-            <select id="query-view-mode">
-              <option value="records">单据汇总视图（去重）</option>
-              <option value="line_items">匹配明细视图</option>
-            </select>
-          </label>
-        </div>
-
-        <div class="actions">
-          <button id="query-run-btn" class="btn btn-primary" type="button">执行查询</button>
-          <button id="query-clear-btn" class="btn btn-ghost" type="button">清空筛选</button>
-          <button id="export-continuous-btn" class="btn btn-secondary" type="button">下载标准连续台账全量副本 (.xlsx)</button>
-          <button id="export-filtered-btn" class="btn btn-secondary" type="button">下载筛选双 Sheet 报表 (.xlsx)</button>
-        </div>
-
-        <div id="query-summary-box" class="summary-bar hidden"></div>
-        <div id="query-version-warning" class="alert-box hidden"></div>
-        <div id="query-results-table" class="table-wrap">
-          <div class="empty-state">
-            <p>点击「执行查询」查看已入账记录；支持按日期、关键词、来源与中文字段组合筛选。</p>
-          </div>
-        </div>
-        <div id="record-detail-modal" class="detail-panel hidden" role="region" aria-label="单据详情与修订历史"></div>
-      </div>
-
-      <!-- 下半区：旧 Excel 导入续记向导 -->
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2>旧 Excel 导入续记与冲突裁决</h2>
-            <p class="card-desc">只读封存历史旧表原件，自动识别新增行、重复行与差异冲突，确认后才入库。</p>
-          </div>
-        </div>
-
-        <div class="grid-4">
-          <label class="field-label">目标台账模板
-            <select id="legacy-template-select"></select>
-          </label>
-          <label class="field-label">来源标识名称
-            <input type="text" id="legacy-source-key" value="现场旧台账" placeholder="例如：现场旧台账" />
-          </label>
-          <label class="field-label">工作表名（可选）
-            <input type="text" id="legacy-sheet-name" placeholder="默认首个工作表" />
-          </label>
-          <label class="field-label">选择 .xlsx 原件
-            <input type="file" id="legacy-file-input" accept=".xlsx" />
-          </label>
-        </div>
-        <div class="actions">
-          <button id="legacy-preview-btn" class="btn btn-primary btn-sm" type="button">封存原件并预览比对</button>
-          <button id="legacy-commit-btn" class="btn btn-secondary btn-sm hidden" type="button">确认导入选中行与裁决</button>
-        </div>
-        <div id="legacy-preview-result" class="table-wrap hidden"></div>
-      </div>
-    </section>
-
-    <!-- ==================== 入口 3：模板中心 ==================== -->
-    <section id="tab-templates" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-templates">
-      <div id="tpl-feedback" class="feedback-banner hidden" role="status"></div>
-
-      <div class="panel-grid panel-grid-templates">
-        <div class="card">
-          <div class="card-head">
-            <div>
-              <h2>步骤 1：上传模板并查看只读结构</h2>
-              <p class="card-desc">支持 .xlsx 与 .docx 格式，系统自动只读封存原件并标出公式与风险提示。</p>
+            <div id="query-summary-box" class="summary-bar hidden"></div>
+            <div id="query-version-warning" class="alert-box hidden"></div>
+            <div id="query-results-table" class="table-wrap">
+              <div class="empty-state"><p>点击「执行查询」查看已入账记录。</p></div>
             </div>
           </div>
 
-          <div class="file-action-row">
-            <input type="file" id="tpl-file-input" accept=".xlsx,.docx" />
-            <button id="tpl-scan-btn" class="btn btn-primary" type="button">上传并扫描结构</button>
-          </div>
-          <div id="tpl-warnings" class="alert-box hidden"></div>
-          <div id="tpl-preview-box" class="preview-scroll">
-            <div class="empty-state">
-              <p>请上传 .xlsx 或 .docx 模板文件，扫描后将在此预览网格或占位符结构。</p>
-            </div>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <div>
-              <h2>步骤 2：中文绑定字段（免写 JSON）</h2>
-              <p class="card-desc">检查系统自动推断的表头字段与明细列，避免同一单值语义角色重复绑定。</p>
-            </div>
-          </div>
-
-          <div class="grid-2">
-            <label class="field-label">模板名称<input type="text" id="tpl-name-input" placeholder="例如：施工材料进场单" /></label>
-            <label class="field-label">台账模式
-              <select id="tpl-ledger-mode">
-                <option value="voucher">单页凭证（超行拦截保草稿）</option>
-                <option value="continuous">连续台账（不限行数）</option>
-              </select>
-            </label>
-          </div>
-          <div class="grid-2">
-            <label class="field-label">台账别称（逗号分隔）<input type="text" id="tpl-aliases-input" placeholder="材料单,进料台账" /></label>
-            <label class="field-label">明细起始行 / 最大行数
-              <div class="inline-form">
-                <input type="number" id="tpl-start-row" value="7" min="1" aria-label="明细起始行" />
-                <input type="number" id="tpl-max-rows" value="8" min="1" placeholder="留空不限" aria-label="最大行数" />
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>旧 Excel 导入续记与冲突裁决</h2>
+                <p class="card-desc">只读封存历史旧表原件，自动识别新增行、重复行与差异冲突，确认后才入库。</p>
               </div>
-            </label>
+            </div>
+            <div class="grid-4">
+              <label class="field-label">目标台账模板<select id="legacy-template-select"></select></label>
+              <label class="field-label">来源标识名称<input type="text" id="legacy-source-key" value="现场旧台账" placeholder="例如：现场旧台账" /></label>
+              <label class="field-label">工作表名（可选）<input type="text" id="legacy-sheet-name" placeholder="默认首个工作表" /></label>
+              <label class="field-label">选择 .xlsx 原件<input type="file" id="legacy-file-input" accept=".xlsx" /></label>
+            </div>
+            <div class="actions">
+              <button id="legacy-preview-btn" class="btn btn-primary btn-sm" type="button">封存原件并预览比对</button>
+              <button id="legacy-commit-btn" class="btn btn-secondary btn-sm hidden" type="button">确认导入选中行与裁决</button>
+            </div>
+            <div id="legacy-preview-result" class="table-wrap hidden"></div>
           </div>
-
-          <div class="section-bar">
-            <h3>表头字段映射</h3>
-            <button id="add-header-binding-btn" class="btn btn-secondary btn-sm" type="button">+ 新增表头字段</button>
-          </div>
-          <div id="tpl-header-bindings" class="bindings-scroll"></div>
-
-          <div class="section-bar">
-            <h3>明细列映射</h3>
-            <button id="add-detail-binding-btn" class="btn btn-secondary btn-sm" type="button">+ 新增明细列</button>
-          </div>
-          <div id="tpl-detail-bindings" class="bindings-scroll"></div>
-
-          <hr class="divider" />
-          <h2 class="sub-card-title">步骤 3：试填样例与保存不可变新版本</h2>
-          <div class="actions">
-            <button id="tpl-preview-render-btn" class="btn btn-secondary" type="button">试填样例并生成副本</button>
-            <a id="tpl-preview-download-link" class="btn btn-success-outline hidden" download>下载试填副本</a>
-            <button id="tpl-save-version-btn" class="btn btn-primary" type="button">保存为新版本</button>
-          </div>
-          <div id="tpl-save-status" class="status-msg hidden"></div>
         </div>
-      </div>
-    </section>
-  </main>
+      </section>
 
-  <script src="/static/app.js?v=20261219b"></script>
+      <!-- ==================== 视图 3：模板中心（完整保留既有功能） ==================== -->
+      <section id="view-templates" class="view-panel view-manage">
+        <div class="manage-container">
+          <div id="tpl-feedback" class="feedback-banner hidden" role="status"></div>
+          <div class="panel-grid panel-grid-templates">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>步骤 1：上传模板并查看只读结构</h2>
+                  <p class="card-desc">支持 .xlsx 与 .docx 格式，保存新模板后返回对话即可自动命中路由。</p>
+                </div>
+              </div>
+              <div class="file-action-row">
+                <input type="file" id="tpl-file-input" accept=".xlsx,.docx" />
+                <button id="tpl-scan-btn" class="btn btn-primary" type="button">上传并扫描结构</button>
+              </div>
+              <div id="tpl-warnings" class="alert-box hidden"></div>
+              <div id="tpl-preview-box" class="preview-scroll">
+                <div class="empty-state"><p>请上传 .xlsx 或 .docx 模板文件，扫描后将在此预览网格或占位符。</p></div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>步骤 2：中文绑定字段（免写 JSON）</h2>
+                  <p class="card-desc">检查表头字段与明细列语义角色，避免同一单值角色重复绑定。</p>
+                </div>
+              </div>
+              <div class="grid-2">
+                <label class="field-label">模板名称<input type="text" id="tpl-name-input" placeholder="例如：设备巡检记录单" /></label>
+                <label class="field-label">台账模式
+                  <select id="tpl-ledger-mode">
+                    <option value="voucher">单页凭证（超行拦截保草稿）</option>
+                    <option value="continuous">连续台账（不限行数）</option>
+                  </select>
+                </label>
+              </div>
+              <div class="grid-2">
+                <label class="field-label">台账别称（逗号分隔）<input type="text" id="tpl-aliases-input" placeholder="巡检单,设备检查" /></label>
+                <label class="field-label">明细起始行 / 最大行数
+                  <div class="inline-form">
+                    <input type="number" id="tpl-start-row" value="7" min="1" aria-label="明细起始行" />
+                    <input type="number" id="tpl-max-rows" value="8" min="1" placeholder="留空不限" aria-label="最大行数" />
+                  </div>
+                </label>
+              </div>
+
+              <div class="section-bar">
+                <h3>表头字段映射</h3>
+                <button id="add-header-binding-btn" class="btn btn-secondary btn-sm" type="button">+ 新增表头字段</button>
+              </div>
+              <div id="tpl-header-bindings" class="bindings-scroll"></div>
+
+              <div class="section-bar">
+                <h3>明细列映射</h3>
+                <button id="add-detail-binding-btn" class="btn btn-secondary btn-sm" type="button">+ 新增明细列</button>
+              </div>
+              <div id="tpl-detail-bindings" class="bindings-scroll"></div>
+
+              <hr class="divider" />
+              <h2 class="sub-card-title">步骤 3：试填样例与保存不可变新版本</h2>
+              <div class="actions">
+                <button id="tpl-preview-render-btn" class="btn btn-secondary" type="button">试填样例并生成副本</button>
+                <a id="tpl-preview-download-link" class="btn btn-success-outline hidden" download>下载试填副本</a>
+                <button id="tpl-save-version-btn" class="btn btn-primary" type="button">保存为新版本</button>
+              </div>
+              <div id="tpl-save-status" class="status-msg hidden"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- 侧滑模型配置抽屉（仅内存生效，绝不回显明文 Key） -->
+  <div id="llm-drawer-backdrop" class="modal-backdrop hidden"></div>
+  <aside id="llm-drawer" class="side-drawer hidden" role="dialog" aria-label="兼容模型配置">
+    <div class="drawer-head">
+      <div>
+        <h3>可选 OpenAI 兼容模型配置</h3>
+        <p class="drawer-desc">默认关闭并完全在本机离线运行；启用后仅发送脱敏字段定义与本次输入，严禁外发任何历史台账或查询结果；密钥仅驻留内存不落盘不回显。</p>
+      </div>
+      <button id="close-llm-drawer-btn" class="btn btn-ghost btn-sm" type="button">收起 (Esc)</button>
+    </div>
+    <label class="checkbox-line">
+      <input type="checkbox" id="llm-enabled-chk" />
+      <span>显式启用兼容模型辅助（选表 / 提取 / 查账规划）</span>
+    </label>
+    <label class="field-label">服务地址（Base URL）<input type="text" id="llm-base-url" placeholder="https://api.openai.com/v1" /></label>
+    <label class="field-label">模型名称（Model）<input type="text" id="llm-model" placeholder="gpt-4o-mini" /></label>
+    <label class="field-label">访问密钥（仅内存生效，不回显不落盘）<input type="password" id="llm-api-key" placeholder="sk-..." autocomplete="off" /></label>
+    <div class="actions">
+      <button id="save-llm-cfg-btn" class="btn btn-primary" type="button">应用内存配置</button>
+    </div>
+  </aside>
+
+  <!-- 统一单据详情与修订历史弹窗（对话回执、查账卡与台账页共用） -->
+  <div id="detail-modal-backdrop" class="modal-backdrop hidden"></div>
+  <div id="record-detail-modal" class="detail-modal hidden" role="dialog" aria-label="单据详情与修订历史"></div>
+
+  <script src="/static/app.js?v=20261219v2"></script>
 </body>
 </html>

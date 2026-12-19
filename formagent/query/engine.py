@@ -169,6 +169,18 @@ class QueryEngine:
                     f"EXISTS (SELECT 1 FROM record_field_values fv WHERE {scope_cond} AND fv.field_key = ? AND COALESCE(fv.value_text, '') LIKE ?)"
                 )
                 params.extend([flt.field_key, f"%{kw_val}%"])
+            elif flt.op == "contains_any":
+                # 在同一白名单 (scope, field_key) 上执行参数化 OR LIKE 同义词匹配，严禁跨列扩散
+                raw_terms = flt.value if isinstance(flt.value, list) else [flt.value]
+                terms = [str(t).strip() for t in raw_terms if t is not None and str(t).strip()]
+                if not terms:
+                    continue
+                or_clause = " OR ".join("COALESCE(fv.value_text, '') LIKE ?" for _ in terms)
+                where_clauses.append(
+                    f"EXISTS (SELECT 1 FROM record_field_values fv WHERE {scope_cond} AND fv.field_key = ? AND ({or_clause}))"
+                )
+                params.append(flt.field_key)
+                params.extend(f"%{t}%" for t in terms)
             elif flt.op == "gte":
                 coerced = self._coerce_filter_value(flt.value, ftype, flt.field_key)
                 where_clauses.append(
@@ -425,3 +437,62 @@ class QueryEngine:
             "page": spec_req.page,
             "page_size": spec_req.page_size,
         }
+
+    def list_distinct_field_values(
+        self,
+        template_id: str,
+        scope: str,
+        field_key: str,
+        keyword: str | None = None,
+        limit: int = 50,
+    ) -> list[str]:
+        """
+        只读列出已确认台账中某个白名单字段的去重取值（用于同姓/别名及类别歧义本地澄清）。
+
+        参数：
+            template_id: 模板 ID。
+            scope: 'header' 或 'detail'。
+            field_key: 白名单字段键名。
+            keyword: 可选模糊包含关键词。
+            limit: 返回数量上限。
+
+        返回值：
+            按出现频次降序排列的去重非空字符串列表。
+        """
+        if scope not in ("header", "detail"):
+            raise ValueError("scope 仅允许 header 或 detail。")
+        tpl_info = self.repo.get_template_version(template_id)
+        if not tpl_info:
+            return []
+        whitelist = self._build_field_whitelist(tpl_info["spec"])
+        if field_key not in whitelist or whitelist[field_key][0] != scope:
+            return []
+
+        where_parts = [
+            "r.template_id = ?",
+            "r.status = 'committed'",
+            "fv.scope = ?",
+            "fv.field_key = ?",
+            "fv.value_text IS NOT NULL",
+            "TRIM(fv.value_text) <> ''",
+        ]
+        params: list[Any] = [template_id, scope, field_key]
+        if keyword and keyword.strip():
+            where_parts.append("fv.value_text LIKE ?")
+            params.append(f"%{keyword.strip()}%")
+        params.append(max(1, min(int(limit), 200)))
+
+        sql = f"""
+            SELECT TRIM(fv.value_text) AS val, COUNT(*) AS cnt
+            FROM record_field_values fv
+            JOIN form_records r ON r.record_id = fv.record_id
+            WHERE {' AND '.join(where_parts)}
+            GROUP BY TRIM(fv.value_text)
+            ORDER BY cnt DESC, val ASC
+            LIMIT ?
+        """
+        # 严格经过 AST 只读审计与只读连接
+        assert_readonly_sql(sql)
+        with self.repo.db.read_connection() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [str(r["val"]) for r in rows]

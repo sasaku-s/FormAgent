@@ -282,6 +282,8 @@ class ExtractResponse(BaseModel):
     missing_price_count: int = 0
     # 提示信息（例如模型未启用回退离线、或上下文钩子提示）
     notices: list[str] = Field(default_factory=list)
+    # 用户输入中模板无对应字段承接的额外信息提示
+    unmapped_hints: list[str] = Field(default_factory=list)
 
 
 class CommitRecordRequest(BaseModel):
@@ -364,7 +366,7 @@ class LegacyCommitRequest(BaseModel):
 
 
 # ==================== 【块 5】统一受限 QuerySpec 与集成接口契约 ====================
-FilterOp = Literal["eq", "contains", "gte", "lte", "in"]  # 允许的受限筛选操作符
+FilterOp = Literal["eq", "contains", "contains_any", "gte", "lte", "in"]  # 允许的受限筛选操作符
 
 
 class FieldFilter(BaseModel):
@@ -440,3 +442,51 @@ class IntegrationDraftRequest(BaseModel):
     user_text: str = Field(..., min_length=1, max_length=8000)
     # 提取模式（默认离线规则）
     mode: Literal["offline", "llm"] = "offline"
+
+
+# ==================== 【块 6】V2 统一对话工作台契约 ====================
+class ChatSessionCreateRequest(BaseModel):
+    """新建对话会话请求。"""
+
+    title: str = Field(default="新对话", min_length=1, max_length=80)
+
+
+class ChatMessageRequest(BaseModel):
+    """向指定会话发送消息或响应澄清卡片的请求。"""
+
+    text: str = Field(default="", max_length=8000)
+    # 用户在选表澄清卡片点选的目标模板 ID
+    selected_template_id: str | None = None
+    # 澄清交互动作标识（如 select_template / query_category / query_person / query_template）
+    clarify_action: str | None = None
+    # 澄清卡片携带的结构化参数
+    clarify_payload: dict[str, Any] = Field(default_factory=dict)
+    # 可选指定提取/路由模式（未传时由后端按是否配置模型自动决定）
+    mode: Literal["offline", "llm"] | None = None
+
+
+class ChatDraftUpdateRequest(BaseModel):
+    """用户在草稿卡片上手动修改表头或明细后的保存请求。"""
+
+    draft: DraftPayload
+
+
+class ChatDraftSwitchTemplateRequest(BaseModel):
+    """用户在草稿卡片上显式切换模板并按原句重新提取的请求。"""
+
+    target_template_id: str = Field(..., min_length=1, max_length=64)
+    # 若留空则使用当前会话最近一次触发草稿的原始输入文本
+    source_text: str | None = None
+    mode: Literal["offline", "llm"] | None = None
+
+
+class ChatDraftCommitRequest(BaseModel):
+    """用户在草稿卡片上人工确认入账请求（严格走两阶段防撕裂提交）。"""
+
+    # 可选覆盖当前草稿（提交前携带界面最新编辑值）
+    draft: DraftPayload | None = None
+    # 可选指定历史草稿消息 ID，用于提交后锁定该卡片防止重复提交
+    draft_message_id: str | None = None
+    # 可选幂等键（未传时复用会话绑定键）
+    idempotency_key: str | None = None
+    extractor_mode: Literal["offline", "llm"] = "offline"

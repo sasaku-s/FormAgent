@@ -35,6 +35,7 @@ from fastapi.responses import FileResponse, HTMLResponse  # 文件下载与首�
 from fastapi.staticfiles import StaticFiles  # 静态资源挂载
 from pydantic import BaseModel  # 运行期局部请求模型
 
+from formagent.chat.service import ChatService  # V2 统一对话编排服务
 from formagent.config import Settings, load_settings  # 配置加载
 from formagent.db.connection import DatabaseManager  # 数据库连接管理
 from formagent.db.repository import FormRepository  # 核心仓储
@@ -46,6 +47,11 @@ from formagent.integration.service import IntegrationService  # 受控只读集�
 from formagent.legacy.importer import LegacyImporter  # 旧表续记引擎
 from formagent.query.engine import QueryEngine  # 统一受限查询引擎
 from formagent.schemas import (  # Pydantic 契约
+    ChatDraftCommitRequest,
+    ChatDraftSwitchTemplateRequest,
+    ChatDraftUpdateRequest,
+    ChatMessageRequest,
+    ChatSessionCreateRequest,
     CommitRecordRequest,
     CommitRecordResponse,
     ExtractRequest,
@@ -164,6 +170,14 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         importer = LegacyImporter(repo, settings.imports_dir)
         integration = IntegrationService(settings, repo, query_engine, http_pool)
         context_provider = NoopContextProvider()
+        chat_service = ChatService(
+            settings=settings,
+            repo=repo,
+            query_engine=query_engine,
+            integration=integration,
+            http_pool=http_pool,
+            commit_fn=_execute_entry_commit,
+        )
 
         state.update(
             {
@@ -175,6 +189,7 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
                 "importer": importer,
                 "integration": integration,
                 "context_provider": context_provider,
+                "chat_service": chat_service,
                 "recovery_summary": recovery_summary,
             }
         )
@@ -236,6 +251,7 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         )
         state["settings"] = updated
         state["integration"].settings = updated
+        state["chat_service"].settings = updated
         return get_status()
 
     # ---------- 3.2 模板中心接口 ----------
@@ -346,9 +362,8 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
                 res.notices.append(f"参考提示：{txt}")
         return res.model_dump()
 
-    @app.post("/api/entry/commit", response_model=CommitRecordResponse)
-    def api_commit_entry(req: CommitRecordRequest) -> CommitRecordResponse:
-        """两阶段防撕裂正式确认入库与原格式出表（幂等键防连点重复）。"""
+    def _execute_entry_commit(req: CommitRecordRequest) -> CommitRecordResponse:
+        """两阶段防撕裂正式确认入库共用核心（旧表单页与 V2 对话草稿卡统一复用）。"""
         s: Settings = state["settings"]
         repo: FormRepository = state["repo"]
         tpl_info = repo.get_template_version(req.draft.template_id, req.draft.version_id)
@@ -401,7 +416,6 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
                 extractor_mode=req.extractor_mode,
             )
             if prep["action"] == "replay":
-                # 命中历史已确认记录，直接幂等重放，绝不重复出表或入账
                 return CommitRecordResponse(
                     record_id=prep["record_id"],
                     seq_no=prep["seq_no"],
@@ -428,7 +442,6 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
                 repo.mark_record_failed(rec_id, str(exc))
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             except Exception as exc:
-                # 渲染或回读失败时将占位记录标记为 failed，保留草稿供同一幂等键重试
                 repo.mark_record_failed(rec_id, str(exc))
                 raise HTTPException(status_code=500, detail=f"出表失败（草稿已保留可重试）：{exc}") from exc
 
@@ -444,6 +457,11 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
                 missing_price_count=prep["missing_price_count"],
                 message="已正式确认入库并生成原格式文件。",
             )
+
+    @app.post("/api/entry/commit", response_model=CommitRecordResponse)
+    def api_commit_entry(req: CommitRecordRequest) -> CommitRecordResponse:
+        """两阶段防撕裂正式确认入库与原格式出表（幂等键防连点重复）。"""
+        return _execute_entry_commit(req)
 
     # ---------- 3.4 台账查询、原单追溯与三种导出接口 ----------
     @app.post("/api/query")
@@ -594,6 +612,100 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         svc: IntegrationService = state["integration"]
         try:
             return svc.create_draft_handoff(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # ---------- 3.7 V2 统一对话工作台接口 ----------
+    @app.get("/api/chat/sessions")
+    def api_list_chat_sessions() -> dict[str, Any]:
+        """列出全部持久化对话会话摘要。"""
+        repo: FormRepository = state["repo"]
+        return {"sessions": repo.list_chat_sessions()}
+
+    @app.post("/api/chat/sessions")
+    def api_create_chat_session(req: ChatSessionCreateRequest) -> dict[str, Any]:
+        """创建新的持久化对话会话。"""
+        repo: FormRepository = state["repo"]
+        return {"session": repo.create_chat_session(title=req.title)}
+
+    @app.get("/api/chat/sessions/{session_id}")
+    def api_get_chat_session(session_id: str) -> dict[str, Any]:
+        """获取指定会话完整消息列表与活跃草稿状态。"""
+        chat_svc: ChatService = state["chat_service"]
+        try:
+            return chat_svc.get_session_detail(session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete("/api/chat/sessions/{session_id}")
+    def api_delete_chat_session(session_id: str) -> dict[str, Any]:
+        """删除对话会话及级联消息（绝不触碰任何已入账台账与文件）。"""
+        repo: FormRepository = state["repo"]
+        ok = repo.delete_chat_session(session_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="未找到指定对话会话。")
+        return {"deleted": True, "ledger_untouched": True}
+
+    @app.post("/api/chat/sessions/{session_id}/message")
+    def api_send_chat_message(session_id: str, req: ChatMessageRequest) -> dict[str, Any]:
+        """向会话发送自然语言消息或响应澄清卡片。"""
+        chat_svc: ChatService = state["chat_service"]
+        try:
+            return chat_svc.handle_message(
+                session_id,
+                text=req.text,
+                selected_template_id=req.selected_template_id,
+                clarify_action=req.clarify_action,
+                clarify_payload=req.clarify_payload,
+                requested_mode=req.mode,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/chat/sessions/{session_id}/draft")
+    def api_update_chat_draft(session_id: str, req: ChatDraftUpdateRequest) -> dict[str, Any]:
+        """保存用户在草稿卡片上的手动修改并实时返回试算金额与单位统计。"""
+        chat_svc: ChatService = state["chat_service"]
+        try:
+            return chat_svc.save_draft_edit(session_id, req.draft)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/chat/sessions/{session_id}/draft/switch-template")
+    def api_switch_chat_draft_template(session_id: str, req: ChatDraftSwitchTemplateRequest) -> dict[str, Any]:
+        """在草稿卡片上切换目标模板并保留原始输入重提取。"""
+        chat_svc: ChatService = state["chat_service"]
+        try:
+            return chat_svc.switch_draft_template(
+                session_id,
+                target_template_id=req.target_template_id,
+                source_text=req.source_text,
+                requested_mode=req.mode,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/chat/sessions/{session_id}/draft/commit")
+    def api_commit_chat_draft(session_id: str, req: ChatDraftCommitRequest) -> dict[str, Any]:
+        """人工确认对话草稿入账并锁定历史草稿卡防重复提交。"""
+        chat_svc: ChatService = state["chat_service"]
+        try:
+            return chat_svc.commit_draft(
+                session_id,
+                draft_override=req.draft,
+                draft_message_id=req.draft_message_id,
+                idempotency_key=req.idempotency_key,
+                extractor_mode=req.extractor_mode,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/chat/sessions/{session_id}/draft/cancel")
+    def api_cancel_chat_draft(session_id: str) -> dict[str, Any]:
+        """显式放弃当前会话未确认草稿（未写入正式台账）。"""
+        chat_svc: ChatService = state["chat_service"]
+        try:
+            return chat_svc.cancel_draft(session_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

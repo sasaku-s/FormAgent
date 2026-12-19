@@ -1115,3 +1115,266 @@ class FormRepository:
             {**dict(r), "summary": json.loads(r["summary_json"] or "{}")}
             for r in rows
         ]
+
+    # ---------- 3.7 V2 对话会话与消息持久化（与权威台账表完全解耦） ----------
+    def _deserialize_chat_session(self, row: Any) -> dict[str, Any]:
+        """将 chat_sessions 数据库行反序列化为结构化字典。"""
+        return {
+            "session_id": row["session_id"],
+            "title": row["title"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "active_draft": json.loads(row["active_draft_json"]) if row["active_draft_json"] else None,
+            "active_idempotency_key": row["active_idempotency_key"],
+            "active_draft_status": row["active_draft_status"],
+            "pending_route": json.loads(row["pending_route_json"]) if row["pending_route_json"] else None,
+            "last_query_spec": json.loads(row["last_query_spec_json"]) if row["last_query_spec_json"] else None,
+            "pending_query_clarify": json.loads(row["pending_query_clarify_json"]) if row["pending_query_clarify_json"] else None,
+            "last_template_id": row["last_template_id"],
+        }
+
+    def create_chat_session(self, title: str = "新对话") -> dict[str, Any]:
+        """
+        创建一个新的持久化对话会话。
+
+        参数：
+            title: 初始会话标题（默认“新对话”）。
+
+        返回值：
+            新创建的会话字典。
+        """
+        now = utc_now_iso()
+        session_id = f"chat_{uuid.uuid4().hex[:12]}"
+        clean_title = (title or "新对话").strip()[:80] or "新对话"
+        with self.db.write_transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO chat_sessions (
+                    session_id, title, created_at, updated_at, active_draft_status
+                ) VALUES (?, ?, ?, ?, 'none')
+                """,
+                (session_id, clean_title, now, now),
+            )
+            row = conn.execute(
+                "SELECT * FROM chat_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return self._deserialize_chat_session(row)
+
+    def list_chat_sessions(self) -> list[dict[str, Any]]:
+        """
+        按更新时间倒序返回全部持久化对话会话摘要。
+
+        参数：
+            无。
+
+        返回值：
+            会话字典列表（含未确认草稿状态标记）。
+        """
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM chat_sessions ORDER BY updated_at DESC, created_at DESC"
+            ).fetchall()
+        return [self._deserialize_chat_session(r) for r in rows]
+
+    def get_chat_session(self, session_id: str) -> dict[str, Any] | None:
+        """
+        读取单个对话会话完整状态（草稿与查账上下文分字段返回）。
+
+        参数：
+            session_id: 会话 ID。
+
+        返回值：
+            会话字典或 None。
+        """
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM chat_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return self._deserialize_chat_session(row)
+
+    def update_chat_session_state(
+        self,
+        session_id: str,
+        *,
+        title: str | None = None,
+        active_draft: Any = ...,
+        active_idempotency_key: Any = ...,
+        active_draft_status: str | None = None,
+        pending_route: Any = ...,
+        last_query_spec: Any = ...,
+        pending_query_clarify: Any = ...,
+        last_template_id: Any = ...,
+    ) -> dict[str, Any] | None:
+        """
+        精确按字段更新对话会话状态（使用 ... 哨兵区分“不修改”与“清空为 NULL”）。
+
+        关键约束：
+            草稿字段与查账字段相互独立，调用方只传查账字段时绝不会覆盖 active_draft。
+        """
+        updates: list[str] = ["updated_at = ?"]
+        now = utc_now_iso()
+        params: list[Any] = [now]
+
+        if title is not None:
+            updates.append("title = ?")
+            params.append(title.strip()[:80] or "新对话")
+        if active_draft is not ...:
+            updates.append("active_draft_json = ?")
+            params.append(json.dumps(active_draft, ensure_ascii=False) if active_draft is not None else None)
+        if active_idempotency_key is not ...:
+            updates.append("active_idempotency_key = ?")
+            params.append(active_idempotency_key)
+        if active_draft_status is not None:
+            updates.append("active_draft_status = ?")
+            params.append(active_draft_status)
+        if pending_route is not ...:
+            updates.append("pending_route_json = ?")
+            params.append(json.dumps(pending_route, ensure_ascii=False) if pending_route is not None else None)
+        if last_query_spec is not ...:
+            updates.append("last_query_spec_json = ?")
+            params.append(json.dumps(last_query_spec, ensure_ascii=False) if last_query_spec is not None else None)
+        if pending_query_clarify is not ...:
+            updates.append("pending_query_clarify_json = ?")
+            params.append(json.dumps(pending_query_clarify, ensure_ascii=False) if pending_query_clarify is not None else None)
+        if last_template_id is not ...:
+            updates.append("last_template_id = ?")
+            params.append(last_template_id)
+
+        params.append(session_id)
+        with self.db.write_transaction() as conn:
+            cur = conn.execute(
+                f"UPDATE chat_sessions SET {', '.join(updates)} WHERE session_id = ?",
+                params,
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT * FROM chat_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return self._deserialize_chat_session(row)
+
+    def append_chat_message(
+        self,
+        session_id: str,
+        role: str,
+        card_type: str = "text",
+        text_content: str = "",
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """
+        向指定会话追加一条持久化消息或结构化卡片，并刷新会话 updated_at。
+
+        参数：
+            session_id: 所属会话 ID。
+            role: user / assistant / system。
+            card_type: 卡片类型（text/template_clarify/draft/commit_receipt/query_result/query_clarify/error）。
+            text_content: 文本内容。
+            payload: 结构化卡片载荷字典。
+
+        返回值：
+            新增消息字典。
+        """
+        now = utc_now_iso()
+        message_id = f"msg_{uuid.uuid4().hex[:12]}"
+        payload_dict = payload or {}
+        with self.db.write_transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO chat_messages (
+                    message_id, session_id, role, card_type, text_content, payload_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    message_id,
+                    session_id,
+                    role,
+                    card_type,
+                    text_content,
+                    json.dumps(payload_dict, ensure_ascii=False),
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE chat_sessions SET updated_at = ? WHERE session_id = ?",
+                (now, session_id),
+            )
+        return {
+            "message_id": message_id,
+            "session_id": session_id,
+            "role": role,
+            "card_type": card_type,
+            "text_content": text_content,
+            "payload": payload_dict,
+            "created_at": now,
+        }
+
+    def list_chat_messages(self, session_id: str) -> list[dict[str, Any]]:
+        """
+        按时间正序读取指定会话的全部持久化消息与卡片。
+
+        参数：
+            session_id: 会话 ID。
+
+        返回值：
+            消息字典列表。
+        """
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT message_id, session_id, role, card_type, text_content, payload_json, created_at
+                FROM chat_messages
+                WHERE session_id = ?
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                (session_id,),
+            ).fetchall()
+        return [
+            {
+                "message_id": r["message_id"],
+                "session_id": r["session_id"],
+                "role": r["role"],
+                "card_type": r["card_type"],
+                "text_content": r["text_content"],
+                "payload": json.loads(r["payload_json"] or "{}"),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def update_chat_message_payload(self, message_id: str, payload: dict[str, Any]) -> bool:
+        """
+        更新单条历史消息的结构化载荷（例如入账后将对应草稿卡片锁定为只读态）。
+
+        参数：
+            message_id: 消息 ID。
+            payload: 新的载荷字典。
+
+        返回值：
+            是否成功更新到记录。
+        """
+        with self.db.write_transaction() as conn:
+            cur = conn.execute(
+                "UPDATE chat_messages SET payload_json = ? WHERE message_id = ?",
+                (json.dumps(payload, ensure_ascii=False), message_id),
+            )
+            return cur.rowcount > 0
+
+    def delete_chat_session(self, session_id: str) -> bool:
+        """
+        删除指定对话会话及其级联消息。
+
+        安全铁律：
+            仅操作 chat_sessions（ON DELETE CASCADE 清理 chat_messages），
+            严禁触碰 form_records、form_line_items、record_field_values 或任何生成文件。
+        """
+        with self.db.write_transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM chat_sessions WHERE session_id = ?",
+                (session_id,),
+            )
+            return cur.rowcount > 0

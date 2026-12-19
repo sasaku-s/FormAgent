@@ -165,3 +165,38 @@ CREATE INDEX IF NOT EXISTS idx_items_fingerprint ON form_line_items(row_fingerpr
 CREATE INDEX IF NOT EXISTS idx_field_values_query ON record_field_values(field_key, scope, value_text, value_num, value_date);
 CREATE INDEX IF NOT EXISTS idx_field_values_record ON record_field_values(record_id, item_id);
 CREATE INDEX IF NOT EXISTS idx_revisions_record ON record_revisions(record_id, created_at);
+
+-- ============================================================================
+-- V2 增量会话与对话消息表（与 9 张权威台账表完全解耦，旧库启动自动补建）
+-- 约束：删除对话仅级联删除 chat_messages，绝不触碰 form_records 及已生成文件。
+-- ============================================================================
+
+-- 10. 对话会话表：草稿状态与查账上下文严格分字段存储，防止插问查账覆写草稿
+CREATE TABLE IF NOT EXISTS chat_sessions (
+    session_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    active_draft_json TEXT NULL,
+    active_idempotency_key TEXT NULL,
+    active_draft_status TEXT NOT NULL DEFAULT 'none' CHECK (active_draft_status IN ('none', 'clarifying', 'editing', 'committed')),
+    pending_route_json TEXT NULL,
+    last_query_spec_json TEXT NULL,
+    pending_query_clarify_json TEXT NULL,
+    last_template_id TEXT NULL
+);
+
+-- 11. 对话消息表：持久化保存文本与结构化卡片，便于刷新后还原只读锁定状态
+CREATE TABLE IF NOT EXISTS chat_messages (
+    message_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
+    card_type TEXT NOT NULL DEFAULT 'text' CHECK (card_type IN ('text', 'template_clarify', 'draft', 'commit_receipt', 'query_result', 'query_clarify', 'error')),
+    text_content TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES chat_sessions(session_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_chat_sessions_updated ON chat_sessions(updated_at DESC);
