@@ -30,7 +30,24 @@ from openpyxl.styles import Alignment, Border, Font, Side  # 边框与字体样�
 from docx import Document  # 生成 .docx 样表
 
 
-# ==================== 【块 2】样表 1：施工材料进场单 (.xlsx) ====================
+# ==================== 【块 2】Excel 凭证单页打印统一配置 ====================
+def _configure_single_page_a4(ws: openpyxl.worksheet.worksheet.Worksheet) -> None:
+    """
+    统一将工作表配置为 A4 纵向单页自适应打印，防止 WPS/Excel 导出 PDF 时末列折页。
+
+    参数：
+        ws: openpyxl 工作表对象。
+
+    返回值：
+        None。
+    """
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.page_setup.orientation = ws.ORIENTATION_PORTRAIT
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 1
+
+
 def build_material_entry_xlsx(out_dir: Path) -> Path:
     """
     生成含合并表头、8 行明细容量与行内/底部公式的虚构材料进场单模板。
@@ -86,9 +103,10 @@ def build_material_entry_xlsx(out_dir: Path) -> Path:
     ws.cell(row=15, column=5, value="=SUM(E7:E14)").font = Font(bold=True)
     ws.cell(row=15, column=7, value="=SUM(G7:G14)").font = Font(bold=True)
 
-    # 设置合理默认列宽，防止 WPS/Excel 导出 PDF 或打印时文字贴边截断
-    for col_letter, width in {"A": 8, "B": 18, "C": 14, "D": 10, "E": 12, "F": 13, "G": 15}.items():
+    # 设置平衡列宽（A=12 确保「项目名称：」冒号完整不贴字），并启用 A4 单页自适应打印
+    for col_letter, width in {"A": 12, "B": 15, "C": 11, "D": 8, "E": 14, "F": 11, "G": 13}.items():
         ws.column_dimensions[col_letter].width = width
+    _configure_single_page_a4(ws)
 
     target = out_dir / "material_entry_v1.xlsx"
     wb.save(target)
@@ -153,9 +171,10 @@ def build_material_entry_mixed_safe_xlsx(out_dir: Path) -> Path:
     ws.cell(row=15, column=5).alignment = Alignment(horizontal="center")
     ws.cell(row=15, column=7, value="=SUM(G7:G14)").font = Font(bold=True)
 
-    # 设置合理列宽，保证 WPS 打印/PDF 清晰无截断
-    for col_letter, width in {"A": 8, "B": 18, "C": 14, "D": 10, "E": 16, "F": 13, "G": 15}.items():
+    # 设置平衡列宽（A=12 确保「项目名称：」冒号完整，E=14 容纳「分单位见明细」），并启用 A4 单页自适应打印
+    for col_letter, width in {"A": 12, "B": 15, "C": 11, "D": 8, "E": 14, "F": 11, "G": 13}.items():
         ws.column_dimensions[col_letter].width = width
+    _configure_single_page_a4(ws)
 
     target = out_dir / "material_entry_mixed_safe_v1.xlsx"
     wb.save(target)
@@ -262,9 +281,10 @@ def build_expense_reimbursement_xlsx(out_dir: Path) -> Path:
     ws.cell(row=13, column=1, value="合计").font = Font(bold=True)
     ws.cell(row=13, column=5, value="=SUM(E7:E12)").font = Font(bold=True)
 
-    # 设置合理列宽，防止 B2/B3/C7 在 WPS 导出 PDF 或打印时文字截断
-    for col_letter, width in {"A": 13, "B": 20, "C": 22, "D": 18, "E": 16}.items():
+    # 设置平衡列宽并启用 A4 单页自适应打印，防止末列金额折页或文字截断
+    for col_letter, width in {"A": 12, "B": 15, "C": 20, "D": 12, "E": 15}.items():
         ws.column_dimensions[col_letter].width = width
+    _configure_single_page_a4(ws)
 
     target = out_dir / "expense_reimbursement_v1.xlsx"
     wb.save(target)

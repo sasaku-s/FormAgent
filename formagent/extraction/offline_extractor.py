@@ -217,7 +217,16 @@ def _extract_header_candidates(
             if m_sup:
                 matched_val = m_sup.group(1).strip()
         if matched_val is None and any(k in "".join(names) for k in ("项目", "工程")):
-            m_proj = re.search(r"(?:\d{1,2}\s*月\s*\d{1,2}\s*[日号]|今天|昨天|前天)?\s*([^\s，,。；;]{2,18}?)(?:进了|采购|进场|发生)", user_text)
+            # 先按顺序剔除常见完整/缺年/相对日期前缀，避免把「2026年12月16日」误吞入项目名称
+            text_no_date = re.sub(
+                r"\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*[日号][\s，,、。；;]*",
+                " ",
+                user_text,
+            )
+            text_no_date = re.sub(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}[\s，,、。；;]*", " ", text_no_date)
+            text_no_date = re.sub(r"\d{1,2}\s*月\s*\d{1,2}\s*[日号][\s，,、。；;]*", " ", text_no_date)
+            text_no_date = re.sub(r"(?:今天|今日|昨天|昨日|前天)[\s，,、。；;]*", " ", text_no_date)
+            m_proj = re.search(r"([^\s，,。；;]{2,18}?)(?:进了|采购|进场|发生)", text_no_date)
             if m_proj and m_proj.group(1).strip():
                 matched_val = m_proj.group(1).strip()
 
