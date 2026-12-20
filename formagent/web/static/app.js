@@ -26,7 +26,20 @@
     supportsLlmPersist: false,
     supportsTemplatePreview: false,
     supportsTemplateInbox: false,
-    ledgerSubTab: "active",
+    ledgerSubTab: "grouped",
+    ledgerTimeRange: "all",
+    ledgerSelectedDate: null,
+    ledgerSelectedCategory: null,
+    ledgerOverviewRes: null,
+    ledgerTrendRes: null,
+    ledgerRankingRes: null,
+    ledgerActiveRes: null,
+    ledgerCategoryField: null,
+    legacyStep: 1,
+    legacyFilterStatus: "all",
+    legacySelectedNewIds: new Set(),
+    legacyConflictDecisions: {},
+    themePref: "system",
     templateSubView: "library",
     templateFormatFilter: "all",
     templateSearchKeyword: "",
@@ -183,21 +196,93 @@
     return Number.isFinite(n) ? n : null;
   }
 
+  // ==================== 【块 1.5】Apple 风格外观主题控制（浅色 / 深色 / 跟随系统） ====================
+  /**
+   * 仅读取非敏感外观偏好键 formagent_theme，绝不将密钥或业务数据写入 localStorage。
+   */
+  function readStoredThemePref() {
+    try {
+      const saved = window.localStorage.getItem("formagent_theme");
+      if (saved === "light" || saved === "dark" || saved === "system") return saved;
+    } catch {
+      // 无痕/禁用存储环境下安全回退跟随系统
+    }
+    return "system";
+  }
+
+  /**
+   * 应用指定外观偏好并同步分段控件选中态与无障碍属性。
+   */
+  function applyThemePreference(pref, { persist = true } = {}) {
+    const clean = pref === "light" || pref === "dark" || pref === "system" ? pref : "system";
+    state.themePref = clean;
+    if (persist) {
+      try {
+        window.localStorage.setItem("formagent_theme", clean);
+      } catch {
+        // 忽略存储写入异常，保持当前会话生效
+      }
+    }
+    const sysDark = Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    const resolved = clean === "dark" || (clean === "system" && sysDark) ? "dark" : "light";
+    const root = document.documentElement;
+    root.dataset.theme = resolved;
+    root.dataset.themePref = clean;
+    root.style.colorScheme = resolved;
+    root.style.backgroundColor = resolved === "dark" ? "#0b0b0d" : "#f2f2f7";
+
+    document.querySelectorAll("#theme-segmented .theme-seg-btn").forEach((btn) => {
+      const active = btn.dataset.themeChoice === clean;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", active ? "true" : "false");
+    });
+  }
+
+  /**
+   * 初始化主题分段控件与系统深浅色实时监听。
+   */
+  function initThemeController() {
+    applyThemePreference(readStoredThemePref(), { persist: false });
+    const btns = Array.from(document.querySelectorAll("#theme-segmented .theme-seg-btn"));
+    btns.forEach((btn, idx) => {
+      btn.onclick = () => applyThemePreference(btn.dataset.themeChoice);
+      btn.onkeydown = (ev) => {
+        if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+        ev.preventDefault();
+        const nextIdx = (idx + (ev.key === "ArrowRight" ? 1 : -1) + btns.length) % btns.length;
+        btns[nextIdx].focus();
+        applyThemePreference(btns[nextIdx].dataset.themeChoice);
+      };
+    });
+    if (window.matchMedia) {
+      const mq = window.matchMedia("(prefers-color-scheme: dark)");
+      const onChange = () => {
+        if (state.themePref === "system") applyThemePreference("system", { persist: false });
+      };
+      if (mq.addEventListener) mq.addEventListener("change", onChange);
+      else if (mq.addListener) mq.addListener(onChange);
+    }
+  }
+
   // ==================== 【块 2】状态栏、后端能力探测、模板列表与视图切换 ====================
   /**
-   * 按后端真实支持情况显隐台账删除/回收站 UI，防止旧后端下出现不可用按钮或 404 请求。
+   * 按后端真实支持情况显隐台账回收站标签与兼容提示，防止旧后端下出现不可用按钮或 404 请求。
    */
   function applyDeleteCapabilityUI() {
     const supported = Boolean(state.supportsRecordDelete);
-    const subtabs = document.getElementById("ledger-subtabs");
+    const delTab = document.getElementById("ledger-tab-deleted");
     const compatNote = document.getElementById("ledger-delete-compat-note");
-    if (subtabs) subtabs.classList.toggle("hidden", !supported);
+    if (delTab) delTab.classList.toggle("hidden", !supported);
     if (compatNote) compatNote.classList.toggle("hidden", supported);
     if (!supported) {
-      state.ledgerSubTab = "active";
-      document.getElementById("ledger-active-pane")?.classList.remove("hidden");
+      if (state.ledgerSubTab === "deleted") {
+        state.ledgerSubTab = "grouped";
+      }
+      document.getElementById("ledger-grouped-pane")?.classList.toggle("hidden", state.ledgerSubTab !== "grouped");
+      document.getElementById("ledger-items-pane")?.classList.toggle("hidden", state.ledgerSubTab !== "items");
       document.getElementById("ledger-deleted-pane")?.classList.add("hidden");
-      document.getElementById("ledger-tab-active")?.classList.add("active");
+      document.getElementById("ledger-tab-grouped")?.classList.toggle("active", state.ledgerSubTab === "grouped");
+      document.getElementById("ledger-tab-items")?.classList.toggle("active", state.ledgerSubTab === "items");
       document.getElementById("ledger-tab-deleted")?.classList.remove("active");
       closeDeleteConfirmModal();
     }
@@ -454,13 +539,16 @@
     state.currentView = target;
     document.querySelectorAll(".view-panel").forEach((p) => p.classList.toggle("active", p.id === `view-${target}`));
     document.querySelectorAll(".sidebar-nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === target));
-    const titleMap = { chat: "智能填表与查账对话", ledger: "台账查询与旧表续记", templates: "模板中心" };
+    const titleMap = { chat: "智能填表与查账对话", ledger: "台账与续记", templates: "模板中心" };
     document.getElementById("topbar-view-title").textContent = titleMap[target];
     document.getElementById("back-to-chat-btn").classList.toggle("hidden", target === "chat");
     if (target === "ledger") {
-      // 仅在后端支持删除能力时刷新回收站数量角标，旧后端零 404 报错
+      // 切入台账与续记自动加载最新宽面板统计、趋势图、排行条与日期分组清单
       if (state.supportsRecordDelete) {
         refreshDeletedRecords({ onlyBadge: state.ledgerSubTab !== "deleted" }).catch(() => {});
+      }
+      if (document.getElementById("query-template-select")?.value) {
+        refreshLedgerDashboard({ refreshOverview: true }).catch(() => {});
       }
     }
     if (target === "templates") {
@@ -485,11 +573,20 @@
     state.modalPreviewData = null;
   }
 
+  /**
+   * 关闭分步「续记 Excel」侧滑抽屉。
+   */
+  function closeLegacyDrawer() {
+    document.getElementById("legacy-import-drawer")?.classList.add("hidden");
+    document.getElementById("legacy-drawer-backdrop")?.classList.add("hidden");
+  }
+
   function closeOverlays() {
     document.getElementById("runtime-info-popover").classList.add("hidden");
     document.getElementById("toggle-runtime-info-btn").setAttribute("aria-expanded", "false");
     document.getElementById("llm-drawer").classList.add("hidden");
     document.getElementById("llm-drawer-backdrop").classList.add("hidden");
+    closeLegacyDrawer();
     closeDeleteConfirmModal();
     closeTemplatePreviewModal();
     document.getElementById("record-detail-modal").classList.add("hidden");
@@ -1451,8 +1548,8 @@
     if (state.supportsRecordDelete) {
       await refreshDeletedRecords({ onlyBadge: state.ledgerSubTab !== "deleted" }).catch(() => {});
     }
-    if (state.currentView === "ledger" && state.ledgerSubTab === "active" && document.getElementById("query-template-select")?.value) {
-      document.getElementById("query-run-btn")?.click();
+    if (state.currentView === "ledger" && document.getElementById("query-template-select")?.value) {
+      await refreshLedgerDashboard({ refreshOverview: true }).catch(() => {});
     }
     // 3. 如需刷新已打开的详情弹窗，重新拉取最新详情
     if (refreshModalRecordId) {
@@ -1612,20 +1709,26 @@
     box.querySelectorAll(".del-restore-btn").forEach((b) => { b.onclick = () => restoreRecordById(b.dataset.rid); });
   }
 
+  /**
+   * 切换台账与续记下方视图（日期清单 / 明细表 / 回收站）。
+   */
   function switchLedgerSubTab(tab) {
     if (!state.supportsRecordDelete && tab === "deleted") {
       applyDeleteCapabilityUI();
       return;
     }
-    state.ledgerSubTab = tab === "deleted" ? "deleted" : "active";
-    const isDel = state.ledgerSubTab === "deleted";
-    document.getElementById("ledger-tab-active").classList.toggle("active", !isDel);
-    document.getElementById("ledger-tab-active").setAttribute("aria-selected", !isDel ? "true" : "false");
-    document.getElementById("ledger-tab-deleted").classList.toggle("active", isDel);
-    document.getElementById("ledger-tab-deleted").setAttribute("aria-selected", isDel ? "true" : "false");
-    document.getElementById("ledger-active-pane").classList.toggle("hidden", isDel);
-    document.getElementById("ledger-deleted-pane").classList.toggle("hidden", !isDel);
-    if (isDel) refreshDeletedRecords().catch((err) => showToast(err.message, "error"));
+    const next = ["grouped", "items", "deleted"].includes(tab) ? tab : "grouped";
+    state.ledgerSubTab = next;
+    document.getElementById("ledger-tab-grouped")?.classList.toggle("active", next === "grouped");
+    document.getElementById("ledger-tab-grouped")?.setAttribute("aria-selected", next === "grouped" ? "true" : "false");
+    document.getElementById("ledger-tab-items")?.classList.toggle("active", next === "items");
+    document.getElementById("ledger-tab-items")?.setAttribute("aria-selected", next === "items" ? "true" : "false");
+    document.getElementById("ledger-tab-deleted")?.classList.toggle("active", next === "deleted");
+    document.getElementById("ledger-tab-deleted")?.setAttribute("aria-selected", next === "deleted" ? "true" : "false");
+    document.getElementById("ledger-grouped-pane")?.classList.toggle("hidden", next !== "grouped");
+    document.getElementById("ledger-items-pane")?.classList.toggle("hidden", next !== "items");
+    document.getElementById("ledger-deleted-pane")?.classList.toggle("hidden", next !== "deleted");
+    if (next === "deleted") refreshDeletedRecords().catch((err) => showToast(err.message, "error"));
   }
 
   async function loadRecordDetail(recordId) {
@@ -1674,7 +1777,7 @@
           </div>
           ${(state.supportsRecordDelete && !isDeleted && detail.status === "committed") ? '<button type="button" id="detail-delete-btn" class="btn btn-danger-outline btn-sm">删除整单（可恢复）</button>' : ""}
         </div>
-        <h4 style="margin:12px 0 4px;font-size:13px;">修订与删除审计历史</h4>
+        <h4 style="margin:12px 0 4px;font-size:15px;">修订与删除审计历史</h4>
         <ul class="rev-list">${historyHtml}</ul>
       `;
       modal.classList.remove("hidden");
@@ -2445,23 +2548,1032 @@
     if (spec.detail_table?.enabled) check(spec.detail_table.columns, detUnique, "明细");
   }
 
-  function buildCurrentQuerySpec() {
-    const tid = document.getElementById("query-template-select").value;
+  // ==================== 【块 6.5】Apple 日历/健康风格台账宽面板、趋势图、排行条与分步续记 ====================
+  /**
+   * 将 Date 对象格式化为本地 YYYY-MM-DD（用于本月/近30天/上月分段计算，避免 UTC 时区偏移）。
+   */
+  function formatLocalYmd(d) {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  }
+
+  /**
+   * 返回某年某月的起止 YYYY-MM-DD（monthIndex 为 0 基）。
+   */
+  function getMonthBounds(year, monthIndex) {
+    const start = new Date(year, monthIndex, 1);
+    const end = new Date(year, monthIndex + 1, 0);
+    return { date_from: formatLocalYmd(start), date_to: formatLocalYmd(end) };
+  }
+
+  /**
+   * 根据当前时间分段控件计算基准起止日期（全部 / 本月 / 近30天 / 上月 / 自定义）。
+   */
+  function resolveTimeRangeBounds() {
+    const range = state.ledgerTimeRange || "all";
+    const now = new Date();
+    if (range === "this_month") {
+      return getMonthBounds(now.getFullYear(), now.getMonth());
+    }
+    if (range === "last_month") {
+      return getMonthBounds(now.getFullYear(), now.getMonth() - 1);
+    }
+    if (range === "last_30d") {
+      const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29);
+      return { date_from: formatLocalYmd(start), date_to: formatLocalYmd(now) };
+    }
+    if (range === "custom") {
+      return {
+        date_from: document.getElementById("query-date-from")?.value || null,
+        date_to: document.getElementById("query-date-to")?.value || null,
+      };
+    }
+    return { date_from: null, date_to: null };
+  }
+
+  /**
+   * 判断模板是否声明了金额或单价语义列（用于无金额模板自动切为笔数统计）。
+   */
+  function templateHasAmountField(tpl) {
+    if (!tpl || !tpl.spec || !tpl.spec.detail_table?.enabled) return false;
+    return (tpl.spec.detail_table.columns || []).some(
+      (c) => c.semantic_role === "amount" || c.semantic_role === "unit_price"
+    );
+  }
+
+  /**
+   * 判断模板是否声明了计量单位列或固定单位（无单位列时隐藏「未标单位」干扰标签）。
+   */
+  function templateHasUnitField(tpl) {
+    if (!tpl || !tpl.spec || !tpl.spec.detail_table?.enabled) return false;
+    const cols = tpl.spec.detail_table.columns || [];
+    const qCol = cols.find((c) => c.semantic_role === "quantity");
+    return Boolean(cols.some((c) => c.semantic_role === "unit") || (qCol && qCol.unit));
+  }
+
+  /**
+   * 自适应选取分类排行分组字段（严禁硬编码模板名）：
+   * 优先明细 material_or_item → 其次表头 subject → 最后首个文本字段。
+   */
+  function pickLedgerCategoryField(tpl) {
+    if (!tpl || !tpl.spec) return null;
+    const cols = tpl.spec.detail_table?.enabled ? (tpl.spec.detail_table.columns || []) : [];
+    const hdrs = tpl.spec.header_fields || [];
+    const matCol = cols.find((c) => c.semantic_role === "material_or_item");
+    if (matCol) return { field_key: matCol.field_key, label: matCol.label || matCol.field_key, scope: "detail" };
+    const subjHdr = hdrs.find((h) => h.semantic_role === "subject");
+    if (subjHdr) return { field_key: subjHdr.field_key, label: subjHdr.label || subjHdr.field_key, scope: "header" };
+    const firstTextCol = cols.find((c) => c.field_type === "text" && !c.is_formula_col);
+    if (firstTextCol) return { field_key: firstTextCol.field_key, label: firstTextCol.label || firstTextCol.field_key, scope: "detail" };
+    const firstTextHdr = hdrs.find((h) => h.field_type === "text");
+    if (firstTextHdr) return { field_key: firstTextHdr.field_key, label: firstTextHdr.label || firstTextHdr.field_key, scope: "header" };
+    return null;
+  }
+
+  /**
+   * 构建基础查询规格（不含图表日期点击与分类点击联动），供趋势柱图与分类排行保留完整可点兄弟项。
+   */
+  function buildBaseQuerySpec(groupByField = null) {
+    const tid = document.getElementById("query-template-select")?.value || "";
     if (!tid) throw new Error("请先选择台账模板");
-    const ck = document.getElementById("query-custom-key").value.trim();
-    const cv = document.getElementById("query-custom-val").value.trim();
-    const src = document.getElementById("query-source-type").value;
+    const bounds = resolveTimeRangeBounds();
+    const ck = document.getElementById("query-custom-key")?.value?.trim() || "";
+    const cv = document.getElementById("query-custom-val")?.value?.trim() || "";
+    const src = document.getElementById("query-source-type")?.value || "";
+    const kw = document.getElementById("query-keyword")?.value?.trim() || "";
+    const filters = [];
+    if (ck && cv) filters.push({ field_key: ck, op: "contains", value: cv });
     return {
       template_id: tid,
-      view_mode: document.getElementById("query-view-mode").value,
-      date_from: document.getElementById("query-date-from").value || null,
-      date_to: document.getElementById("query-date-to").value || null,
+      view_mode: "line_items",
+      date_from: bounds.date_from,
+      date_to: bounds.date_to,
       source_types: src ? [src] : [],
-      keyword: document.getElementById("query-keyword").value.trim() || null,
-      field_filters: ck && cv ? [{ field_key: ck, op: "contains", value: cv }] : [],
+      keyword: kw || null,
+      field_filters: filters,
+      group_by_field: groupByField || null,
       page: 1,
-      page_size: 100,
+      page_size: 500,
     };
+  }
+
+  /**
+   * 趋势图专用查询规格：含时间范围 + 已选分类 + 高级筛选，但不含图表选中日期，
+   * 保证选中某一分类后趋势图只反映该分类的真实日/月分布，且各日期柱仍可切换。
+   */
+  function buildTrendQuerySpec() {
+    const base = buildBaseQuerySpec(null);
+    if (state.ledgerSelectedCategory) {
+      base.field_filters = [
+        ...base.field_filters,
+        {
+          field_key: state.ledgerSelectedCategory.field_key,
+          op: "eq",
+          value: state.ledgerSelectedCategory.value,
+        },
+      ];
+    }
+    return base;
+  }
+
+  /**
+   * 分类排行专用查询规格：含时间范围 + 已选日期 + 高级筛选，但不含已选分类，
+   * 保留同一时间/日期下其他全部分类以便一键切换对比。
+   */
+  function buildRankingQuerySpec(catField) {
+    const base = buildBaseQuerySpec(catField ? catField.field_key : null);
+    if (state.ledgerSelectedDate) {
+      base.date_from = state.ledgerSelectedDate.dateFrom;
+      base.date_to = state.ledgerSelectedDate.dateTo;
+    }
+    return base;
+  }
+
+  /**
+   * 判断模板是否在表头或明细配置了业务编码（business_key），用于续记时判断是否具备可靠去重/冲突检测能力。
+   */
+  function templateHasBusinessKey(tpl) {
+    if (!tpl || !tpl.spec) return false;
+    const h = (tpl.spec.header_fields || []).some((f) => f.semantic_role === "business_key");
+    const d = tpl.spec.detail_table?.enabled
+      ? (tpl.spec.detail_table.columns || []).some((c) => c.semantic_role === "business_key")
+      : false;
+    return h || d;
+  }
+
+  /**
+   * 汇总、日期清单、明细表与「导出筛选报表」100% 共用的唯一权威查询规格。
+   */
+  function buildCurrentQuerySpec(viewModeOverride = null) {
+    const base = buildBaseQuerySpec(null);
+    if (viewModeOverride) base.view_mode = viewModeOverride;
+    if (state.ledgerSelectedDate) {
+      base.date_from = state.ledgerSelectedDate.dateFrom;
+      base.date_to = state.ledgerSelectedDate.dateTo;
+    }
+    if (state.ledgerSelectedCategory) {
+      base.field_filters = [
+        ...base.field_filters,
+        {
+          field_key: state.ledgerSelectedCategory.field_key,
+          op: "eq",
+          value: state.ledgerSelectedCategory.value,
+        },
+      ];
+    }
+    return base;
+  }
+
+  /**
+   * 格式化紧凑金额刻度标签（如 12000 → 1.2万），保证图表 Y 轴与柱顶清爽不拥挤。
+   */
+  function formatCompactNumber(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return "";
+    if (Math.abs(n) >= 10000) return `${(n / 10000).toFixed(n % 10000 === 0 ? 0 : 1)}万`;
+    return Number.isInteger(n) ? String(n) : n.toFixed(1);
+  }
+
+  /**
+   * 渲染宽面板左侧核心摘要（严格执行：缺价不计零、不兼容版本不强合、无金额自动切笔数）。
+   */
+  function renderLedgerHeroSummary(res, tpl) {
+    const box = document.getElementById("ledger-hero-summary");
+    if (!box) return;
+    const sum = res?.summary || {};
+    const recCnt = Number(sum.distinct_record_count || 0);
+    const itemCnt = Number(sum.matched_item_count || 0);
+    const missingRows = Number(sum.missing_price_rows || 0);
+    const hasAmtCol = templateHasAmountField(tpl);
+    const incompat = Boolean(res?.has_incompatible_versions);
+    const knownAmt = sum.matched_total_amount;
+    const unitAggs = templateHasUnitField(tpl)
+      ? (sum.unit_aggregates || [])
+      : (sum.unit_aggregates || []).filter((u) => u.unit && u.unit !== "未标单位");
+
+    if (!res || !res.has_records || recCnt === 0) {
+      box.innerHTML = `
+        <div class="ledger-stat-eyebrow">${escapeHtml(tpl?.name || "当前台账")}</div>
+        <div class="ledger-stat-value num-text">暂无记录</div>
+        <div class="ledger-stat-sub">当前筛选条件下没有已确认单据，可通过对话录入或点击右上「续记 Excel」导入。</div>`;
+      return;
+    }
+
+    // 有金额口径、版本兼容且存在至少一笔已知金额时突出展示已知金额；否则切换为笔数，绝不虚构 0 元
+    const showMoney = hasAmtCol && !incompat && knownAmt !== null && knownAmt !== undefined;
+    const eyebrow = showMoney
+      ? (missingRows > 0 ? "已知金额汇总（不含缺价行）" : "当前筛选总金额")
+      : (incompat ? "命中单据（多版本分列）" : (hasAmtCol ? "命中单据（全缺价未计零）" : "当前筛选总单据"));
+    const mainVal = showMoney ? formatMoney(knownAmt) : `共 ${recCnt} 单`;
+    const unitsHtml = unitAggs.length
+      ? `<div class="ledger-stat-units">${unitAggs.map((u) => `<span class="ledger-unit-pill">${escapeHtml(u.total_quantity)} ${escapeHtml(u.unit)}</span>`).join("")}</div>`
+      : "";
+    const missingHtml = missingRows > 0
+      ? `<div class="ledger-missing-note">含 ${escapeHtml(missingRows)} 行缺价，未计为 0</div>`
+      : "";
+    box.innerHTML = `
+      <div class="ledger-stat-eyebrow">${escapeHtml(eyebrow)}</div>
+      <div class="ledger-stat-value num-text">${escapeHtml(mainVal)}</div>
+      <div class="ledger-stat-sub">共 ${escapeHtml(recCnt)} 单 · ${escapeHtml(itemCnt)} 行明细</div>
+      ${unitsHtml}
+      ${missingHtml}`;
+  }
+
+  /**
+   * 按日期或月份分桶构建趋势柱图数据（跨度 <= 45 天按日，> 45 天自动按月聚合）。
+   * 缺价统计严格基于当前命中明细行（matched_items），杜绝混合单按分类过滤时串入无关行缺价点。
+   */
+  function buildTrendBuckets(trendRes, tpl) {
+    const records = trendRes?.matched_records || [];
+    const items = trendRes?.matched_items || [];
+    if (!records.length) return { mode: "day", metric: "count", buckets: [] };
+    const hasAmtCol = templateHasAmountField(tpl);
+    const hasDetailTable = Boolean(tpl?.spec?.detail_table?.enabled);
+    const incompat = Boolean(trendRes?.has_incompatible_versions);
+    const useAmount = hasAmtCol && !incompat && trendRes?.summary?.matched_total_amount !== null;
+
+    // 基于命中明细精确按日期累计缺价行数，仅当模板无明细表时才回退主单 missing_price_count
+    const missingByDate = new Map();
+    if (hasDetailTable) {
+      items.forEach((it) => {
+        if (!it.missing_price) return;
+        const d = String(it.record_date || "").slice(0, 10);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return;
+        missingByDate.set(d, (missingByDate.get(d) || 0) + 1);
+      });
+    }
+
+    const dated = records
+      .map((r) => String(r.record_date || "").slice(0, 10))
+      .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+      .sort();
+    let mode = "day";
+    if (dated.length >= 2) {
+      const spanMs = new Date(`${dated[dated.length - 1]}T00:00:00`).getTime() - new Date(`${dated[0]}T00:00:00`).getTime();
+      if (spanMs / 86400000 > 45) mode = "month";
+    }
+
+    const map = new Map();
+    records.forEach((r) => {
+      const rawDate = String(r.record_date || "").slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) return;
+      const key = mode === "month" ? rawDate.slice(0, 7) : rawDate;
+      if (!map.has(key)) {
+        let dateFrom = key;
+        let dateTo = key;
+        if (mode === "month") {
+          const [yy, mm] = key.split("-").map(Number);
+          const b = getMonthBounds(yy, mm - 1);
+          dateFrom = b.date_from;
+          dateTo = b.date_to;
+        }
+        map.set(key, {
+          key,
+          shortLabel: mode === "month" ? key.slice(2) : key.slice(5),
+          dateFrom,
+          dateTo,
+          amount: 0,
+          hasAmount: false,
+          count: 0,
+          missingPriceCount: 0,
+        });
+      }
+      const b = map.get(key);
+      b.count += 1;
+      if (!hasDetailTable) {
+        b.missingPriceCount += Number(r.missing_price_count || 0);
+      }
+      if (r.matched_subtotal_amount !== null && r.matched_subtotal_amount !== undefined) {
+        b.amount = Math.round((b.amount + Number(r.matched_subtotal_amount)) * 10000) / 10000;
+        b.hasAmount = true;
+      }
+    });
+
+    if (hasDetailTable) {
+      missingByDate.forEach((cnt, rawDate) => {
+        const key = mode === "month" ? rawDate.slice(0, 7) : rawDate;
+        const b = map.get(key);
+        if (b) b.missingPriceCount += cnt;
+      });
+    }
+
+    const buckets = Array.from(map.values()).sort((a, b) => a.key.localeCompare(b.key));
+    return { mode, metric: useAmount ? "amount" : "count", buckets };
+  }
+
+  /**
+   * 同步更新趋势图横向滚动提示（>6 天或发生实际溢出时清晰提示左右滑动）。
+   */
+  function updateTrendScrollHint(host, bucketCount) {
+    const hintEl = document.getElementById("ledger-chart-scroll-hint");
+    if (!host || !hintEl) return;
+    const isOverflow = bucketCount > 6 || host.scrollWidth > host.clientWidth + 2;
+    if (!isOverflow) {
+      hintEl.classList.add("hidden");
+      hintEl.textContent = "";
+      return;
+    }
+    const atEnd = host.scrollLeft + host.clientWidth >= host.scrollWidth - 4;
+    hintEl.textContent = atEnd
+      ? `共 ${bucketCount} 项 · 已滑至末尾`
+      : `共 ${bucketCount} 项 · 左右滑动查看更多 →`;
+    hintEl.classList.remove("hidden");
+  }
+
+  /**
+   * 渲染 Apple 健康风格蓝色圆角趋势柱状图（支持分类联动范围明示、CSS Grid 6 天零截断、>6 天可滑提示）。
+   */
+  function renderLedgerTrendChart(trendRes, tpl) {
+    const host = document.getElementById("ledger-trend-chart");
+    const titleEl = document.getElementById("ledger-chart-title");
+    const hintEl = document.getElementById("ledger-chart-scroll-hint");
+    if (!host) return;
+    const { mode, metric, buckets } = buildTrendBuckets(trendRes, tpl);
+    if (titleEl) {
+      const mTxt = metric === "amount" ? "金额趋势" : "单量趋势";
+      const unitTxt = mode === "month" ? "按月" : "按日";
+      const catScope = state.ledgerSelectedCategory
+        ? ` · 仅含 ${state.ledgerSelectedCategory.label}：${state.ledgerSelectedCategory.value}`
+        : "";
+      titleEl.textContent = `${mTxt}（${unitTxt}${catScope}）`;
+    }
+    if (!buckets.length) {
+      host.innerHTML = '<div class="trend-empty">暂无可绘制的日期趋势数据</div>';
+      if (hintEl) hintEl.classList.add("hidden");
+      return;
+    }
+
+    const vals = buckets.map((b) => (metric === "amount" ? (b.hasAmount ? b.amount : 0) : b.count));
+    const maxVal = Math.max(...vals, 1);
+    const hasSel = Boolean(state.ledgerSelectedDate);
+    const wrapCls = buckets.length > 6 ? "trend-bars-wrap is-scrollable" : "trend-bars-wrap is-fit";
+
+    // 简洁 3 档 Y 轴刻度（放在独立的 .trend-plot-area 内，顶部预留 12px 防最大值文字被裁切）
+    const gridsHtml = [0, 0.5, 1]
+      .map((ratio) => {
+        const pct = ratio * 100;
+        const yTxt = formatCompactNumber(Math.round(maxVal * ratio * 10) / 10);
+        return `<div class="trend-grid-line" style="bottom:${pct}%;"></div><span class="trend-y-label" style="bottom:${pct}%;">${escapeHtml(yTxt)}</span>`;
+      })
+      .join("");
+
+    const barsHtml = buckets
+      .map((b, idx) => {
+        const v = vals[idx];
+        const heightPct = v > 0 ? Math.max(8, Math.round((v / maxVal) * 100)) : 4;
+        const isActive = state.ledgerSelectedDate?.key === b.key;
+        const disp = metric === "amount"
+          ? (b.hasAmount ? formatCompactNumber(b.amount) : "缺价")
+          : `${b.count}单`;
+        const missDot = b.missingPriceCount > 0 ? '<span class="trend-missing-dot" title="含缺价行，未计为 0"></span>' : "";
+        const ariaText = `${b.key}，${metric === "amount" ? (b.hasAmount ? formatMoney(b.amount) : "全缺价未计零") : `${b.count} 单`}${b.missingPriceCount > 0 ? `，含 ${b.missingPriceCount} 行缺价` : ""}`;
+        return `<button type="button" class="trend-bar-btn ${isActive ? "active" : ""}" data-bkey="${escapeHtml(b.key)}" data-bfrom="${escapeHtml(b.dateFrom)}" data-bto="${escapeHtml(b.dateTo)}" data-blabel="${escapeHtml(b.key)}" aria-pressed="${isActive ? "true" : "false"}" aria-label="${escapeHtml(ariaText)}" title="${escapeHtml(ariaText)}">
+          <span class="trend-bar-val">${escapeHtml(disp)}${missDot}</span>
+          <span class="trend-bar-col" style="height:${heightPct}%;"></span>
+        </button>`;
+      })
+      .join("");
+
+    const labelsHtml = buckets
+      .map((b) => `<span class="trend-x-label ${state.ledgerSelectedDate?.key === b.key ? "active" : ""}">${escapeHtml(b.shortLabel)}</span>`)
+      .join("");
+
+    host.innerHTML = `<div class="${wrapCls}" style="--bar-count:${buckets.length};"><div class="trend-plot-area">${gridsHtml}<div class="trend-bars-stage ${hasSel ? "has-selection" : ""}">${barsHtml}</div></div><div class="trend-labels-row">${labelsHtml}</div></div>`;
+    host.scrollLeft = 0;
+    updateTrendScrollHint(host, buckets.length);
+    host.onscroll = () => updateTrendScrollHint(host, buckets.length);
+
+    const barBtns = Array.from(host.querySelectorAll(".trend-bar-btn"));
+    const toggleBar = (btn) => {
+      const k = btn.dataset.bkey;
+      if (state.ledgerSelectedDate?.key === k) {
+        state.ledgerSelectedDate = null;
+      } else {
+        state.ledgerSelectedDate = {
+          key: k,
+          label: btn.dataset.blabel,
+          dateFrom: btn.dataset.bfrom,
+          dateTo: btn.dataset.bto,
+        };
+      }
+      refreshLedgerDashboard({ refreshOverview: false }).catch((e) => showToast(e.message, "error"));
+    };
+    barBtns.forEach((btn, idx) => {
+      btn.onclick = () => toggleBar(btn);
+      btn.onkeydown = (ev) => {
+        if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+          ev.preventDefault();
+          const next = (idx + (ev.key === "ArrowRight" ? 1 : -1) + barBtns.length) % barBtns.length;
+          barBtns[next].focus();
+        }
+      };
+    });
+  }
+
+  /**
+   * 渲染宽面板底部紧凑分类排行条（Top 6，自适应字段，支持点击/键盘联动 field_filters eq 筛选）。
+   */
+  function renderLedgerCategoryRanking(overviewRes, tpl, catField) {
+    const section = document.getElementById("ledger-ranking-section");
+    const host = document.getElementById("ledger-category-ranking");
+    const titleEl = document.getElementById("ledger-ranking-title");
+    if (!section || !host) return;
+    const rows = overviewRes?.summary?.grouped_summary || overviewRes?.grouped_summary || [];
+    if (!catField || !rows.length || overviewRes?.has_incompatible_versions) {
+      section.classList.add("hidden");
+      return;
+    }
+
+    const hasAmtCol = templateHasAmountField(tpl);
+    const useAmount = hasAmtCol && rows.some((r) => r.matched_amount !== null && r.matched_amount !== undefined);
+    const sorted = [...rows]
+      .sort((a, b) => {
+        const av = useAmount ? Number(a.matched_amount || 0) : Number(a.item_count ?? a.record_count ?? 0);
+        const bv = useAmount ? Number(b.matched_amount || 0) : Number(b.item_count ?? b.record_count ?? 0);
+        return bv - av;
+      })
+      .slice(0, 6);
+
+    const maxV = Math.max(
+      ...sorted.map((r) => (useAmount ? Number(r.matched_amount || 0) : Number(r.item_count ?? r.record_count ?? 0))),
+      1
+    );
+    if (titleEl) {
+      const scopeTxt = state.ledgerSelectedDate
+        ? `仅 ${state.ledgerSelectedDate.label} 全部分类 · 可点击切换`
+        : "当前时间范围全部分类 · 可点击切换";
+      titleEl.textContent = `按「${catField.label}」构成（${scopeTxt}）`;
+    }
+
+    host.innerHTML = sorted
+      .map((r) => {
+        const gVal = String(r.group_value || "未填写");
+        const cnt = Number(r.item_count ?? r.record_count ?? 0);
+        const rawV = useAmount ? Number(r.matched_amount || 0) : cnt;
+        const pct = rawV > 0 ? Math.max(4, Math.round((rawV / maxV) * 100)) : 2;
+        const active = state.ledgerSelectedCategory?.field_key === catField.field_key && state.ledgerSelectedCategory?.value === gVal;
+        const valText = useAmount
+          ? (r.matched_amount !== null && r.matched_amount !== undefined ? `${formatMoney(r.matched_amount)} · ${cnt} 项` : `缺价 · ${cnt} 项`)
+          : `${cnt} ${catField.scope === "header" ? "单" : "项"}`;
+        return `<button type="button" class="rank-row-btn ${active ? "active" : ""}" data-gval="${escapeHtml(gVal)}" aria-pressed="${active ? "true" : "false"}">
+          <span class="rank-label">${escapeHtml(gVal)}</span>
+          <span class="rank-track"><span class="rank-fill" style="width:${pct}%;"></span></span>
+          <span class="rank-value">${escapeHtml(valText)}</span>
+        </button>`;
+      })
+      .join("");
+
+    host.querySelectorAll(".rank-row-btn").forEach((btn) => {
+      btn.onclick = () => {
+        const gv = btn.dataset.gval;
+        if (gv === "未填写") return showToast("「未填写」分组不支持精确等值筛选", "info");
+        if (state.ledgerSelectedCategory?.field_key === catField.field_key && state.ledgerSelectedCategory?.value === gv) {
+          state.ledgerSelectedCategory = null;
+        } else {
+          state.ledgerSelectedCategory = { field_key: catField.field_key, label: catField.label, value: gv };
+        }
+        refreshLedgerDashboard({ refreshOverview: false }).catch((e) => showToast(e.message, "error"));
+      };
+    });
+    section.classList.remove("hidden");
+  }
+
+  /**
+   * 渲染宽面板底部可清除条件胶囊条。
+   */
+  function renderLedgerActiveChips() {
+    const box = document.getElementById("ledger-active-chips");
+    if (!box) return;
+    const chips = [];
+    const rangeLabelMap = { this_month: "本月", last_30d: "近30天", last_month: "上月", custom: "自定义日期" };
+    if (state.ledgerTimeRange !== "all") {
+      chips.push({ kind: "range", text: `时间：${rangeLabelMap[state.ledgerTimeRange] || state.ledgerTimeRange}` });
+    }
+    if (state.ledgerSelectedDate) {
+      chips.push({ kind: "date", text: `图表日期：${state.ledgerSelectedDate.label}` });
+    }
+    if (state.ledgerSelectedCategory) {
+      chips.push({ kind: "category", text: `${state.ledgerSelectedCategory.label}：${state.ledgerSelectedCategory.value}` });
+    }
+    const kw = document.getElementById("query-keyword")?.value?.trim();
+    if (kw) chips.push({ kind: "keyword", text: `关键词：${kw}` });
+    const src = document.getElementById("query-source-type")?.value;
+    if (src) chips.push({ kind: "source", text: `来源：${(SOURCE_LABELS[src] || {}).text || src}` });
+    const ck = document.getElementById("query-custom-key")?.value;
+    const cv = document.getElementById("query-custom-val")?.value?.trim();
+    if (ck && cv) chips.push({ kind: "custom", text: `字段包含：${cv}` });
+
+    if (!chips.length) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    box.innerHTML =
+      chips.map((c) => `<button type="button" class="active-filter-chip" data-kind="${escapeHtml(c.kind)}">${escapeHtml(c.text)} ×</button>`).join("") +
+      '<button type="button" id="ledger-chips-clear-all" class="btn btn-ghost btn-sm">清除筛选</button>';
+    box.classList.remove("hidden");
+    box.querySelectorAll(".active-filter-chip").forEach((btn) => {
+      btn.onclick = () => {
+        const k = btn.dataset.kind;
+        let needOverview = false;
+        if (k === "range") { setLedgerTimeRange("all"); return; }
+        if (k === "date") state.ledgerSelectedDate = null;
+        if (k === "category") state.ledgerSelectedCategory = null;
+        if (k === "keyword") { document.getElementById("query-keyword").value = ""; needOverview = true; }
+        if (k === "source") { document.getElementById("query-source-type").value = ""; needOverview = true; }
+        if (k === "custom") { document.getElementById("query-custom-val").value = ""; needOverview = true; }
+        refreshLedgerDashboard({ refreshOverview: needOverview }).catch((e) => showToast(e.message, "error"));
+      };
+    });
+    document.getElementById("ledger-chips-clear-all")?.addEventListener("click", clearAllLedgerFilters);
+  }
+
+  /**
+   * 渲染下方 Apple 日历/健康风格日期分组清单（整行点击打开详情弹窗，金额等宽右对齐）。
+   */
+  function renderLedgerGroupedList(res, tpl) {
+    const box = document.getElementById("ledger-grouped-list");
+    if (!box) return;
+    const records = res?.matched_records || [];
+    if (!records.length) {
+      box.innerHTML = '<div class="ledger-date-group"><div class="empty-state"><p>当前条件下暂无已确认单据。</p></div></div>';
+      return;
+    }
+    // 按 record_id 精确汇总命中明细行中的品名摘要与缺价行数（防止混合单按分类过滤时误标无关行缺价）
+    const hasDetailTable = Boolean(tpl?.spec?.detail_table?.enabled);
+    const itemSummaryMap = new Map();
+    const missingByRecord = new Map();
+    (res?.matched_items || []).forEach((it) => {
+      if (it.missing_price) {
+        missingByRecord.set(it.record_id, (missingByRecord.get(it.record_id) || 0) + 1);
+      }
+      if (!it.material_or_item) return;
+      if (!itemSummaryMap.has(it.record_id)) itemSummaryMap.set(it.record_id, []);
+      const arr = itemSummaryMap.get(it.record_id);
+      if (arr.length < 2 && !arr.includes(it.material_or_item)) arr.push(it.material_or_item);
+    });
+
+    const groups = new Map();
+    records.forEach((r) => {
+      const dk = r.record_date || "未标注日期";
+      if (!groups.has(dk)) groups.set(dk, []);
+      groups.get(dk).push(r);
+    });
+
+    const hasAmtCol = templateHasAmountField(tpl);
+    box.innerHTML = Array.from(groups.entries())
+      .map(([dk, list]) => {
+        const rowsHtml = list
+          .map((r) => {
+            const sm = SOURCE_LABELS[r.source_type] || { text: r.source_type, cls: "badge-legacy" };
+            const subItems = itemSummaryMap.get(r.record_id) || [];
+            const metaText = [`#${r.seq_no}`, subItems.join("、")].filter(Boolean).join(" · ");
+            const hasMiss = hasDetailTable
+              ? (missingByRecord.get(r.record_id) || 0) > 0
+              : Number(r.missing_price_count || 0) > 0;
+            let amtHtml = "";
+            if (!hasAmtCol) {
+              amtHtml = `<span class="ledger-row-amount is-missing" style="color:var(--text-secondary);">1 单</span>`;
+            } else if (r.matched_subtotal_amount !== null && r.matched_subtotal_amount !== undefined) {
+              amtHtml = `<span class="ledger-row-amount">${escapeHtml(formatMoney(r.matched_subtotal_amount))}</span>`;
+            } else {
+              amtHtml = `<span class="ledger-row-amount is-missing">缺价未计零</span>`;
+            }
+            const delBtn = state.supportsRecordDelete
+              ? `<button type="button" class="btn btn-danger-outline btn-sm rec-del-btn" data-rid="${escapeHtml(r.record_id)}">删除</button>`
+              : "";
+            return `<div class="ledger-record-row" role="button" tabindex="0" data-rid="${escapeHtml(r.record_id)}">
+              <div class="ledger-row-main">
+                <div class="ledger-row-title-line">
+                  <span class="ledger-row-subject">${escapeHtml(r.primary_subject || "未填写主体")}</span>
+                  <span class="data-badge ${sm.cls}">${escapeHtml(sm.text)}</span>
+                  ${hasMiss ? '<span class="chip chip-warn">含缺价</span>' : ""}
+                </div>
+                <div class="ledger-row-meta">${escapeHtml(metaText)}</div>
+              </div>
+              <div class="ledger-row-right">
+                ${amtHtml}
+                <div class="ledger-row-actions">
+                  <button type="button" class="btn btn-secondary btn-sm rec-det-btn" data-rid="${escapeHtml(r.record_id)}">详情</button>
+                  ${delBtn}
+                  <a class="inline-dl-link" href="/api/records/${encodeURIComponent(r.record_id)}/download" download>下载</a>
+                </div>
+              </div>
+            </div>`;
+          })
+          .join("");
+        return `<div class="ledger-date-group">
+          <div class="ledger-date-group-head"><span>${escapeHtml(dk)}</span><span>${escapeHtml(list.length)} 单</span></div>
+          ${rowsHtml}
+        </div>`;
+      })
+      .join("");
+
+    box.querySelectorAll(".ledger-record-row").forEach((row) => {
+      const rid = row.dataset.rid;
+      row.onclick = (ev) => {
+        if (ev.target.closest("button, a")) return;
+        loadRecordDetail(rid);
+      };
+      row.onkeydown = (ev) => {
+        if ((ev.key === "Enter" || ev.key === " ") && !ev.target.closest("button, a")) {
+          ev.preventDefault();
+          loadRecordDetail(rid);
+        }
+      };
+    });
+    box.querySelectorAll(".rec-det-btn").forEach((b) => { b.onclick = () => loadRecordDetail(b.dataset.rid); });
+    box.querySelectorAll(".rec-del-btn").forEach((b) => { b.onclick = () => openDeleteRecordConfirm(b.dataset.rid); });
+  }
+
+  /**
+   * 渲染匹配明细表视图（与汇总/日期清单/导出 100% 共用 effectiveQuerySpec）。
+   */
+  function renderLedgerItemsTable(res) {
+    const tblBox = document.getElementById("query-results-table");
+    if (!tblBox) return;
+    const items = res?.matched_items || [];
+    if (!items.length) {
+      tblBox.innerHTML = '<div class="empty-state"><p>当前条件下暂无匹配明细行。</p></div>';
+      return;
+    }
+    let html = '<table><thead><tr><th>单号</th><th>日期</th><th>品名/科目</th><th class="num-cell">数量</th><th>单位</th><th class="num-cell">单价</th><th class="num-cell">金额</th><th>操作</th></tr></thead><tbody>';
+    items.forEach((it) => {
+      html += `<tr><td class="num-text">#${escapeHtml(it.seq_no ?? "-")}</td><td class="num-text">${escapeHtml(it.record_date || "")}</td><td>${escapeHtml(it.material_or_item || "")}</td><td class="num-cell">${escapeHtml(it.quantity ?? "")}</td><td>${escapeHtml(it.unit || "")}</td><td class="num-cell">${escapeHtml(it.unit_price ?? "")}</td><td class="num-cell">${escapeHtml(it.amount !== null && it.amount !== undefined ? it.amount : (it.missing_price ? "缺价" : ""))}</td><td><button type="button" class="btn btn-secondary btn-sm rec-det-btn" data-rid="${escapeHtml(it.record_id)}">查看原单</button></td></tr>`;
+    });
+    tblBox.innerHTML = html + "</tbody></table>";
+    tblBox.querySelectorAll(".rec-det-btn").forEach((b) => { b.onclick = () => loadRecordDetail(b.dataset.rid); });
+  }
+
+  /**
+   * 刷新台账宽分析面板、趋势柱图、分类排行条、日期清单与明细表（三层口径联动且按需并发去重请求）。
+   */
+  async function refreshLedgerDashboard({ refreshOverview = true } = {}) {
+    const tid = document.getElementById("query-template-select")?.value || "";
+    if (!tid) return;
+    const tpl = state.templates.find((t) => t.template_id === tid) || null;
+    const catField = pickLedgerCategoryField(tpl);
+    state.ledgerCategoryField = catField;
+    setFeedbackBanner("ledger-feedback", "");
+
+    const hasDate = Boolean(state.ledgerSelectedDate);
+    const hasCat = Boolean(state.ledgerSelectedCategory);
+    const postQuery = (spec) =>
+      apiFetch("/api/query", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(spec),
+      });
+
+    if (!hasDate && !hasCat) {
+      // 无子筛选：仅发 1 次权威请求同时驱动摘要、趋势、排行、清单与明细表
+      const baseRes = await postQuery(buildBaseQuerySpec(catField ? catField.field_key : null));
+      state.ledgerOverviewRes = baseRes;
+      state.ledgerTrendRes = baseRes;
+      state.ledgerRankingRes = baseRes;
+      state.ledgerActiveRes = baseRes;
+    } else if (hasCat && !hasDate) {
+      // 仅选分类：趋势图与汇总/清单共用已选分类结果；排行保留未选分类的全量结果供切换
+      const needRank = refreshOverview || !state.ledgerRankingRes || state.ledgerRankingRes === state.ledgerActiveRes;
+      const tasks = [postQuery(buildTrendQuerySpec())];
+      if (needRank) tasks.push(postQuery(buildRankingQuerySpec(catField)));
+      const [trendRes, rankRes] = await Promise.all(tasks);
+      state.ledgerTrendRes = trendRes;
+      state.ledgerActiveRes = trendRes;
+      if (rankRes) state.ledgerRankingRes = rankRes;
+    } else if (hasDate && !hasCat) {
+      // 仅选日期：排行与汇总/清单共用已选日期结果；趋势图保留完整日期轴供切换
+      const needTrend = refreshOverview || !state.ledgerTrendRes || state.ledgerTrendRes === state.ledgerActiveRes;
+      const tasks = [postQuery(buildRankingQuerySpec(catField))];
+      if (needTrend) tasks.push(postQuery(buildTrendQuerySpec()));
+      const [rankRes, trendRes] = await Promise.all(tasks);
+      state.ledgerRankingRes = rankRes;
+      state.ledgerActiveRes = rankRes;
+      if (trendRes) state.ledgerTrendRes = trendRes;
+    } else {
+      // 同时选中日期 + 分类：并发拉齐三层精确口径
+      const [trendRes, rankRes, activeRes] = await Promise.all([
+        postQuery(buildTrendQuerySpec()),
+        postQuery(buildRankingQuerySpec(catField)),
+        postQuery(buildCurrentQuerySpec("line_items")),
+      ]);
+      state.ledgerTrendRes = trendRes;
+      state.ledgerRankingRes = rankRes;
+      state.ledgerActiveRes = activeRes;
+    }
+
+    const vw = document.getElementById("query-version-warning");
+    if (vw) {
+      if (state.ledgerActiveRes.has_incompatible_versions) {
+        vw.classList.remove("hidden");
+        vw.textContent = state.ledgerActiveRes.version_incompatibility_notice || "存在不兼容版本，已分列统计。";
+      } else {
+        vw.classList.add("hidden");
+      }
+    }
+
+    renderLedgerHeroSummary(state.ledgerActiveRes, tpl);
+    renderLedgerTrendChart(state.ledgerTrendRes, tpl);
+    renderLedgerCategoryRanking(state.ledgerRankingRes, tpl, catField);
+    renderLedgerActiveChips();
+    renderLedgerGroupedList(state.ledgerActiveRes, tpl);
+    renderLedgerItemsTable(state.ledgerActiveRes);
+  }
+
+  function setLedgerTimeRange(range) {
+    state.ledgerTimeRange = range || "all";
+    state.ledgerSelectedDate = null;
+    document.querySelectorAll("#ledger-time-seg .ledger-time-btn").forEach((btn) => {
+      const active = btn.dataset.range === state.ledgerTimeRange;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", active ? "true" : "false");
+    });
+    document.getElementById("ledger-custom-date-row")?.classList.toggle("hidden", state.ledgerTimeRange !== "custom");
+    if (state.ledgerTimeRange !== "custom") {
+      refreshLedgerDashboard({ refreshOverview: true }).catch((e) => showToast(e.message, "error"));
+    }
+  }
+
+  function clearAllLedgerFilters() {
+    state.ledgerTimeRange = "all";
+    state.ledgerSelectedDate = null;
+    state.ledgerSelectedCategory = null;
+    ["query-date-from", "query-date-to", "query-keyword", "query-source-type", "query-custom-key", "query-custom-val"].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.value = "";
+    });
+    document.querySelectorAll("#ledger-time-seg .ledger-time-btn").forEach((btn) => {
+      const active = btn.dataset.range === "all";
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", active ? "true" : "false");
+    });
+    document.getElementById("ledger-custom-date-row")?.classList.add("hidden");
+    refreshLedgerDashboard({ refreshOverview: true }).catch((e) => showToast(e.message, "error"));
+  }
+
+  // ---------- 分步「续记 Excel」抽屉控制器 ----------
+  function setLegacyStep(stepNo) {
+    state.legacyStep = stepNo;
+    [1, 2, 3].forEach((n) => {
+      document.getElementById(`legacy-step-${n}`)?.classList.toggle("hidden", n !== stepNo);
+    });
+    document.querySelectorAll(".legacy-stepper .legacy-step").forEach((el) => {
+      const n = Number(el.dataset.step || 0);
+      el.classList.toggle("active", n === stepNo);
+      el.classList.toggle("done", n < stepNo);
+    });
+  }
+
+  function openLegacyDrawer() {
+    closeOverlays();
+    const curTid = document.getElementById("query-template-select")?.value;
+    const legSel = document.getElementById("legacy-template-select");
+    if (curTid && legSel && state.templates.some((t) => t.template_id === curTid)) {
+      legSel.value = curTid;
+    }
+    setLegacyStep(state.legacyPreview ? state.legacyStep : 1);
+    document.getElementById("legacy-import-drawer")?.classList.remove("hidden");
+    document.getElementById("legacy-drawer-backdrop")?.classList.remove("hidden");
+  }
+
+  /**
+   * 评估当前续记预览是否具备可靠的 business_key 去重与冲突检测条件，返回边界说明。
+   */
+  function analyzeLegacyDedupCapability(pv) {
+    const tpl = state.templates.find((t) => t.template_id === pv?.template_id) || null;
+    const hasTplBizKey = templateHasBusinessKey(tpl);
+    const rows = pv?.rows || [];
+    const rowsWithBizKey = rows.filter((r) => String(r.business_key || "").trim() !== "").length;
+    const reliable = hasTplBizKey && (rows.length === 0 || rowsWithBizKey > 0);
+    return { hasTplBizKey, rowsWithBizKey, reliable };
+  }
+
+  /**
+   * 渲染续记步骤 2 顶部去重边界提示与非误导性统计卡（严禁在无业务键时用裸 0 暗示无重复/无冲突）。
+   */
+  function renderLegacyDedupHeader(pv) {
+    const warnEl = document.getElementById("legacy-dedup-warning");
+    const skipMetaEl = document.getElementById("legacy-skip-meta");
+    const countsEl = document.getElementById("legacy-diff-counts");
+    if (!pv || !countsEl) return;
+
+    const { hasTplBizKey, reliable } = analyzeLegacyDedupCapability(pv);
+    if (warnEl) {
+      if (!reliable) {
+        warnEl.className = "alert-box";
+        warnEl.textContent = !hasTplBizKey
+          ? "当前模板未配置「业务编码（business_key）」，系统无法按业务单号可靠去重或识别字段变更冲突；仅会对同一工作表完全一致的历史导入行跳过，且不会与对话录入记录自动判重。请逐行核对下方实际内容后再确认导入。"
+          : "本表各行的「业务编码（business_key）」为空，系统无法按单号可靠去重或检测改值冲突；仅对同表完全一致的历史导入行跳过。请逐行核对实际内容。";
+        warnEl.classList.remove("hidden");
+      } else {
+        warnEl.className = "question-box";
+        warnEl.textContent = "已按业务编码（business_key）与整行内容指纹完成增量、重复与改值冲突比对。";
+        warnEl.classList.remove("hidden");
+      }
+    }
+
+    if (skipMetaEl) {
+      const skippedSum = (pv.summary_rows_skipped || []).length;
+      const anomCnt = (pv.anomaly_rows || []).length;
+      const parts = [];
+      if (skippedSum > 0) parts.push(`已自动排除疑似合计行 ${skippedSum} 行`);
+      if (anomCnt > 0) parts.push(`异常待留意 ${anomCnt} 行`);
+      skipMetaEl.textContent = parts.join(" · ");
+      skipMetaEl.classList.toggle("hidden", parts.length === 0);
+    }
+
+    if (!reliable) {
+      const mCnt = Number(pv.matched_count || 0);
+      const card2Val = mCnt > 0 ? String(mCnt) : "无法可靠去重";
+      const card2Cls = mCnt > 0 ? "legacy-diff-num" : "legacy-diff-num is-text";
+      const card2Sub = mCnt > 0 ? "同表完全一致跳过（非业务键去重）" : "无业务键 · 仅同表完全一致可跳过";
+      countsEl.innerHTML = `
+        <div class="legacy-diff-card is-new"><span class="legacy-diff-num">${escapeHtml(pv.new_count ?? 0)}</span><span class="legacy-diff-label">待人工确认导入</span></div>
+        <div class="legacy-diff-card is-warn"><span class="${card2Cls}">${escapeHtml(card2Val)}</span><span class="legacy-diff-label">重复检测受限</span><span class="legacy-diff-sub">${escapeHtml(card2Sub)}</span></div>
+        <div class="legacy-diff-card is-warn"><span class="legacy-diff-num is-text">未启用冲突检测</span><span class="legacy-diff-label">改值冲突</span><span class="legacy-diff-sub">需模板配置业务编码</span></div>`;
+      return;
+    }
+
+    countsEl.innerHTML = `
+      <div class="legacy-diff-card is-new"><span class="legacy-diff-num">${escapeHtml(pv.new_count ?? 0)}</span><span class="legacy-diff-label">新增行</span></div>
+      <div class="legacy-diff-card"><span class="legacy-diff-num">${escapeHtml(pv.matched_count ?? 0)}</span><span class="legacy-diff-label">重复跳过</span></div>
+      <div class="legacy-diff-card is-conflict"><span class="legacy-diff-num">${escapeHtml(pv.conflict_count ?? 0)}</span><span class="legacy-diff-label">冲突待裁决</span></div>`;
+  }
+
+  /**
+   * 按语义角色优先级排序续记行字段（使用模板中文字段名，严禁裸露英文 key）。
+   */
+  function buildOrderedLegacyFields(tpl, headerObj, detailObj) {
+    const roleOrder = {
+      business_key: 1,
+      date: 2,
+      subject: 3,
+      material_or_item: 4,
+      spec: 5,
+      quantity: 6,
+      unit: 7,
+      unit_price: 8,
+      amount: 9,
+      none: 20,
+    };
+    const metaMap = {};
+    if (tpl?.spec) {
+      (tpl.spec.header_fields || []).forEach((f) => { metaMap[f.field_key] = { label: f.label || f.field_key, role: f.semantic_role || "none", ord: roleOrder[f.semantic_role] ?? 20 }; });
+      (tpl.spec.detail_table?.columns || []).forEach((c) => { metaMap[c.field_key] = { label: c.label || c.field_key, role: c.semantic_role || "none", ord: roleOrder[c.semantic_role] ?? 20 }; });
+    }
+    const merged = { ...(headerObj || {}), ...(detailObj || {}) };
+    return Object.entries(merged)
+      .filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== "")
+      .map(([k, v]) => {
+        const meta = metaMap[k] || { label: k, role: "none", ord: 30 };
+        const disp = meta.role === "amount" && toFloatOrNull(v) !== null ? formatMoney(v) : String(v);
+        return { key: k, label: meta.label, value: disp, raw: v, role: meta.role, ord: meta.ord };
+      })
+      .sort((a, b) => a.ord - b.ord || a.label.localeCompare(b.label));
+  }
+
+  /**
+   * 构造冲突行「系统原值 vs 本次新值」逐字段差异对比表 HTML。
+   */
+  function buildConflictDiffTableHtml(tpl, row) {
+    const snap = row.conflict_existing_snapshot;
+    if (!snap) return "";
+    const labelMap = buildFieldLabelMap(state.legacyPreview?.template_id);
+    const oldAll = { ...(snap.header || {}), ...(snap.detail || {}) };
+    const newAll = { ...(row.header || {}), ...(row.detail || {}) };
+    const allKeys = Array.from(new Set([...Object.keys(oldAll), ...Object.keys(newAll)]));
+    const changed = [];
+    allKeys.forEach((k) => {
+      const ov = oldAll[k] === null || oldAll[k] === undefined ? "" : String(oldAll[k]).trim();
+      const nv = newAll[k] === null || newAll[k] === undefined ? "" : String(newAll[k]).trim();
+      if (ov !== nv) {
+        changed.push({
+          label: labelMap[k] || k,
+          oldText: ov || "（空）",
+          newText: nv || "（空）",
+        });
+      }
+    });
+    if (!changed.length) return "";
+    const trs = changed
+      .map((d) => `<tr><td><strong>${escapeHtml(d.label)}</strong></td><td class="diff-old">${escapeHtml(d.oldText)}</td><td class="diff-new">${escapeHtml(d.newText)}</td></tr>`)
+      .join("");
+    return `<div class="legacy-conflict-diff">
+      <div class="legacy-conflict-diff-head">冲突字段对照（共 ${escapeHtml(changed.length)} 处差异，请确认保留原值、修订覆写或作为新行）</div>
+      <table><thead><tr><th>字段名</th><th>系统原值</th><th>本次新值</th></tr></thead><tbody>${trs}</tbody></table>
+    </div>`;
+  }
+
+  function renderLegacyDiffTable() {
+    const pv = state.legacyPreview;
+    const box = document.getElementById("legacy-preview-result");
+    if (!pv || !box) return;
+    if (pv.is_exact_duplicate_batch) {
+      box.innerHTML = `<div class="alert-box" style="margin:8px;">${escapeHtml(pv.message || "该文件已完全导入过，无需重复入账。")}</div>`;
+      return;
+    }
+    const tpl = state.templates.find((t) => t.template_id === pv.template_id) || null;
+    const filter = state.legacyFilterStatus || "all";
+    const rows = (pv.rows || []).filter((r) => {
+      if (filter === "all") return true;
+      if (filter === "skip") return r.diff_status === "existing_match" || r.diff_status === "matched_unchanged";
+      return r.diff_status === filter;
+    });
+    if (!rows.length) {
+      box.innerHTML = '<div class="empty-state"><p>当前状态筛选下没有差异行。</p></div>';
+      return;
+    }
+
+    const cardsHtml = rows
+      .map((r) => {
+        const lm = LEGACY_STATUS_LABELS[r.diff_status] || { text: r.diff_status, cls: "badge-skip" };
+        const pid = r.preview_row_id;
+        const cardCls = r.diff_status === "conflict_row"
+          ? "legacy-row-card is-conflict"
+          : (r.diff_status === "existing_match" || r.diff_status === "matched_unchanged" ? "legacy-row-card is-skip" : "legacy-row-card");
+        const bizChip = r.business_key ? `<span class="chip chip-info">业务编码：${escapeHtml(r.business_key)}</span>` : "";
+        const missChip = r.missing_price ? '<span class="chip chip-warn">缺价未计零</span>' : "";
+        let ctrlHtml = '<span class="muted">自动跳过</span>';
+        if (r.diff_status === "new_row") {
+          const checked = state.legacySelectedNewIds.has(pid) ? "checked" : "";
+          ctrlHtml = `<label style="display:inline-flex;align-items:center;gap:6px;margin:0;cursor:pointer;font-size:14px;"><input type="checkbox" class="legacy-new-chk" value="${escapeHtml(pid)}" ${checked} /><span>确认导入</span></label>`;
+        } else if (r.diff_status === "conflict_row") {
+          const curDec = state.legacyConflictDecisions[pid]?.decision || "keep_existing";
+          ctrlHtml = `<select class="legacy-conflict-sel" data-pid="${escapeHtml(pid)}" data-target="${escapeHtml(r.conflict_target_record_id || "")}" style="margin:0;width:auto;font-size:14px;padding:5px 9px;">
+            <option value="keep_existing" ${curDec === "keep_existing" ? "selected" : ""}>保留原值</option>
+            <option value="overwrite" ${curDec === "overwrite" ? "selected" : ""}>修订覆写</option>
+            <option value="insert_new" ${curDec === "insert_new" ? "selected" : ""}>作为新行</option>
+          </select>`;
+        }
+        const orderedFields = buildOrderedLegacyFields(tpl, r.header, r.detail);
+        const fieldsHtml = orderedFields.length
+          ? orderedFields.map((f) => `<div class="legacy-kv"><span class="legacy-kv-k">${escapeHtml(f.label)}</span><span class="legacy-kv-v">${escapeHtml(f.value)}</span></div>`).join("")
+          : '<div class="muted">（未解析到可展示字段）</div>';
+        const missKv = r.missing_price ? '<div class="legacy-kv"><span class="legacy-kv-k">金额状态</span><span class="legacy-kv-v is-missing">缺价未计零</span></div>' : "";
+        const conflictDiffHtml = r.diff_status === "conflict_row" ? buildConflictDiffTableHtml(tpl, r) : "";
+        return `<article class="${cardCls}" data-lstatus="${escapeHtml(r.diff_status)}">
+          <div class="legacy-row-card-head">
+            <div class="legacy-row-head-left">
+              <span class="legacy-row-no">第 ${escapeHtml(r.source_row_no)} 行</span>
+              <span class="data-badge ${lm.cls}">${escapeHtml(lm.text)}</span>
+              ${bizChip}${missChip}
+            </div>
+            <div>${ctrlHtml}</div>
+          </div>
+          <div class="legacy-row-fields">${fieldsHtml}${missKv}</div>
+          ${conflictDiffHtml}
+          <div class="muted" style="margin:0;">${escapeHtml(r.diff_note || "")}</div>
+        </article>`;
+      })
+      .join("");
+
+    box.innerHTML = `<div class="legacy-row-list">${cardsHtml}</div>`;
+    box.querySelectorAll(".legacy-new-chk").forEach((chk) => {
+      chk.onchange = () => {
+        if (chk.checked) state.legacySelectedNewIds.add(chk.value);
+        else state.legacySelectedNewIds.delete(chk.value);
+      };
+    });
+    box.querySelectorAll(".legacy-conflict-sel").forEach((sel) => {
+      sel.onchange = () => {
+        state.legacyConflictDecisions[sel.dataset.pid] = {
+          preview_row_id: sel.dataset.pid,
+          decision: sel.value,
+          target_record_id: sel.dataset.target || null,
+          reason: "网页人工冲突裁决",
+        };
+      };
+    });
+  }
+
+  function renderLegacyConfirmSummary() {
+    const pv = state.legacyPreview;
+    const box = document.getElementById("legacy-confirm-summary");
+    if (!pv || !box) return;
+    const { reliable } = analyzeLegacyDedupCapability(pv);
+    const newCnt = state.legacySelectedNewIds.size;
+    const decVals = Object.values(state.legacyConflictDecisions);
+    const overwriteCnt = decVals.filter((d) => d.decision === "overwrite").length;
+    const insertCnt = decVals.filter((d) => d.decision === "insert_new").length;
+    const keepCnt = decVals.filter((d) => d.decision === "keep_existing").length;
+    const warnLi = !reliable
+      ? '<li style="color:var(--warn-text);"><strong>去重提醒：</strong>当前模板未配置或本表缺少「业务编码」，本次仅按您逐行人工勾选导入，不会与对话录入记录自动判重。</li>'
+      : "";
+    box.innerHTML = `
+      <div><strong>即将写入台账的人工核对摘要</strong></div>
+      <ul style="margin:8px 0 0;padding-left:20px;">
+        <li>工作表：<strong>${escapeHtml(pv.selected_sheet || "-")}</strong> · 来源标识：<strong>${escapeHtml(pv.source_key || "-")}</strong></li>
+        <li>勾选导入新增行：<strong class="num-text">${escapeHtml(newCnt)}</strong> 行</li>
+        <li>冲突裁决：修订覆写 <strong class="num-text">${escapeHtml(overwriteCnt)}</strong> 项、作为新行 <strong class="num-text">${escapeHtml(insertCnt)}</strong> 项、保留原值 <strong class="num-text">${escapeHtml(keepCnt)}</strong> 项</li>
+        ${warnLi}
+        <li>历史原件已只读封存且绝不修改；点击下方按钮后才正式入账。</li>
+      </ul>`;
+  }
+
+  function buildCurrentQuerySpecCompat() {
+    return buildCurrentQuerySpec("line_items");
   }
 
   // ==================== 【块 7】事件绑定与启动初始化 ====================
@@ -2554,8 +3666,12 @@
       state.preselectedTemplate = null;
       renderPreselectedTemplateBar();
     };
-    document.getElementById("ledger-tab-active").onclick = () => switchLedgerSubTab("active");
+    document.getElementById("ledger-tab-grouped").onclick = () => switchLedgerSubTab("grouped");
+    document.getElementById("ledger-tab-items").onclick = () => switchLedgerSubTab("items");
     document.getElementById("ledger-tab-deleted").onclick = () => switchLedgerSubTab("deleted");
+    document.getElementById("open-legacy-drawer-btn").onclick = openLegacyDrawer;
+    document.getElementById("close-legacy-drawer-btn").onclick = closeLegacyDrawer;
+    document.getElementById("legacy-drawer-backdrop").onclick = closeLegacyDrawer;
     document.getElementById("deleted-template-filter").onchange = () => refreshDeletedRecords().catch((e) => showToast(e.message, "error"));
     document.getElementById("deleted-refresh-btn").onclick = () => refreshDeletedRecords().catch((e) => showToast(e.message, "error"));
 
@@ -2673,50 +3789,40 @@
       closeOverlays();
     });
 
-    // 台账视图事件
-    document.getElementById("query-template-select").onchange = refreshQueryCustomFieldOptions;
-    document.getElementById("query-clear-btn").onclick = () => {
-      ["query-date-from", "query-date-to", "query-keyword", "query-source-type", "query-custom-key", "query-custom-val"].forEach((id) => { document.getElementById(id).value = ""; });
-      document.getElementById("query-view-mode").value = "records";
-      setFeedbackBanner("ledger-feedback", "");
+    // 台账与续记（Apple 日历/健康宽面板 + 趋势图 + 分类排行条 + 分步续记抽屉）
+    document.getElementById("query-template-select").onchange = () => {
+      state.ledgerSelectedDate = null;
+      state.ledgerSelectedCategory = null;
+      refreshQueryCustomFieldOptions();
+      refreshLedgerDashboard({ refreshOverview: true }).catch((e) => showToast(e.message, "error"));
     };
-    document.getElementById("query-run-btn").onclick = async () => {
-      try {
-        setFeedbackBanner("ledger-feedback", "");
-        const spec = buildCurrentQuerySpec();
-        const res = await apiFetch("/api/query", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(spec) });
-        const sumBox = document.getElementById("query-summary-box");
-        sumBox.classList.remove("hidden");
-        const unitsTxt = (res.summary.unit_aggregates || []).map((u) => `${escapeHtml(u.unit)}: ${escapeHtml(u.total_quantity)}`).join("；") || "无";
-        sumBox.innerHTML = `<span>命中单据：<strong class="num-text">${escapeHtml(res.summary.distinct_record_count)}</strong></span><span>明细行：<strong class="num-text">${escapeHtml(res.summary.matched_item_count)}</strong></span><span>匹配小计：<strong class="num-text">${escapeHtml(res.has_incompatible_versions ? "不兼容版本分列" : (res.summary.matched_total_amount ?? "无/缺价"))}</strong></span><span>分单位数量：<strong class="num-text">${unitsTxt}</strong></span><span>缺价行数：<strong class="num-text">${escapeHtml(res.summary.missing_price_rows)}</strong></span>`;
-        const vw = document.getElementById("query-version-warning");
-        if (res.has_incompatible_versions) { vw.classList.remove("hidden"); vw.textContent = res.version_incompatibility_notice || "存在不兼容版本"; } else vw.classList.add("hidden");
-        const tblBox = document.getElementById("query-results-table");
-        if (!res.has_records) { tblBox.innerHTML = '<div class="empty-state"><p>当前条件下暂无已入账记录。</p></div>'; return; }
-        if (spec.view_mode === "records") {
-          let html = '<table><thead><tr><th>流水号</th><th>日期</th><th>核心对象</th><th>来源</th><th class="num-cell">整单金额</th><th class="num-cell">筛选小计</th><th>操作</th></tr></thead><tbody>';
-          res.matched_records.forEach((r) => {
-            const sm = SOURCE_LABELS[r.source_type] || { text: r.source_type, cls: "badge-legacy" };
-            const delBtnHtml = state.supportsRecordDelete
-              ? `<button type="button" class="btn btn-danger-outline btn-sm rec-del-btn" data-rid="${escapeHtml(r.record_id)}">删除</button>`
-              : "";
-            html += `<tr><td class="num-text">${escapeHtml(r.seq_no)}</td><td class="num-text">${escapeHtml(r.record_date || "")}</td><td>${escapeHtml(r.primary_subject || "")}</td><td><span class="data-badge ${sm.cls}">${escapeHtml(sm.text)}</span></td><td class="num-cell">${escapeHtml(r.computed_total_amount ?? "缺价")}</td><td class="num-cell">${escapeHtml(r.matched_subtotal_amount ?? "缺价")}</td><td><div class="table-action-cell"><button type="button" class="btn btn-secondary btn-sm rec-det-btn" data-rid="${escapeHtml(r.record_id)}">查看详情</button>${delBtnHtml}<a class="inline-dl-link" href="/api/records/${encodeURIComponent(r.record_id)}/download" download>下载</a></div></td></tr>`;
-          });
-          tblBox.innerHTML = html + "</tbody></table>";
-          tblBox.querySelectorAll(".rec-det-btn").forEach((b) => { b.onclick = () => loadRecordDetail(b.dataset.rid); });
-          tblBox.querySelectorAll(".rec-del-btn").forEach((b) => { b.onclick = () => openDeleteRecordConfirm(b.dataset.rid); });
-        } else {
-          let html = '<table><thead><tr><th>单号</th><th>日期</th><th>品名/科目</th><th class="num-cell">数量</th><th>单位</th><th class="num-cell">单价</th><th class="num-cell">金额</th><th>操作</th></tr></thead><tbody>';
-          res.matched_items.forEach((it) => {
-            html += `<tr><td class="num-text">#${escapeHtml(it.seq_no ?? "-")} / ${escapeHtml(it.record_id)}</td><td class="num-text">${escapeHtml(it.record_date || "")}</td><td>${escapeHtml(it.material_or_item || "")}</td><td class="num-cell">${escapeHtml(it.quantity ?? "")}</td><td>${escapeHtml(it.unit || "")}</td><td class="num-cell">${escapeHtml(it.unit_price ?? "")}</td><td class="num-cell">${escapeHtml(it.amount ?? (it.missing_price ? "缺价" : ""))}</td><td><button type="button" class="btn btn-secondary btn-sm rec-det-btn" data-rid="${escapeHtml(it.record_id)}">查看原单</button></td></tr>`;
-          });
-          tblBox.innerHTML = html + "</tbody></table>";
-          tblBox.querySelectorAll(".rec-det-btn").forEach((b) => { b.onclick = () => loadRecordDetail(b.dataset.rid); });
-        }
-      } catch (err) {
+    const timeBtns = Array.from(document.querySelectorAll("#ledger-time-seg .ledger-time-btn"));
+    timeBtns.forEach((btn, idx) => {
+      btn.onclick = () => setLedgerTimeRange(btn.dataset.range);
+      btn.onkeydown = (ev) => {
+        if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+        ev.preventDefault();
+        const nextIdx = (idx + (ev.key === "ArrowRight" ? 1 : -1) + timeBtns.length) % timeBtns.length;
+        timeBtns[nextIdx].focus();
+        setLedgerTimeRange(timeBtns[nextIdx].dataset.range);
+      };
+    });
+    document.getElementById("ledger-apply-custom-date-btn").onclick = () => {
+      state.ledgerSelectedDate = null;
+      refreshLedgerDashboard({ refreshOverview: true }).catch((e) => showToast(e.message, "error"));
+    };
+    document.getElementById("toggle-ledger-more-filters").onclick = (ev) => {
+      const panel = document.getElementById("ledger-more-filters-panel");
+      const open = panel.classList.toggle("hidden") === false;
+      ev.currentTarget.setAttribute("aria-expanded", open ? "true" : "false");
+    };
+    document.getElementById("query-clear-btn").onclick = clearAllLedgerFilters;
+    document.getElementById("query-run-btn").onclick = () => {
+      state.ledgerSelectedDate = null;
+      refreshLedgerDashboard({ refreshOverview: true }).catch((err) => {
         setFeedbackBanner("ledger-feedback", "查询失败：" + err.message, "error");
         showToast(err.message, "error");
-      }
+      });
     };
     document.getElementById("export-continuous-btn").onclick = async () => {
       const tid = document.getElementById("query-template-select").value;
@@ -2725,17 +3831,17 @@
       catch (err) { showToast(err.message, "error"); }
     };
     document.getElementById("export-filtered-btn").onclick = async () => {
-      try { await triggerBlobDownload("/api/exports/filtered", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(buildCurrentQuerySpec()) }, "filtered_report.xlsx", "已下载筛选报表"); }
+      try { await triggerBlobDownload("/api/exports/filtered", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(buildCurrentQuerySpec("records")) }, "filtered_report.xlsx", "已下载筛选报表"); }
       catch (err) { showToast(err.message, "error"); }
     };
 
-    // 旧表续记
+    // 分步「续记 Excel」抽屉事件（禁止自动入库，须走 1→2→3 人工确认）
     document.getElementById("legacy-preview-btn").onclick = async () => {
       const tid = document.getElementById("legacy-template-select").value;
       const srcKey = document.getElementById("legacy-source-key").value.trim();
       const sheet = document.getElementById("legacy-sheet-name").value.trim();
       const f = document.getElementById("legacy-file-input");
-      if (!tid || !srcKey || !f.files.length) return setFeedbackBanner("ledger-feedback", "请选择模板、填写来源标识并上传 .xlsx 文件。", "warning");
+      if (!tid || !srcKey || !f.files.length) return showToast("请选择模板、填写来源标识并上传 .xlsx 文件。", "warning");
       const fd = new FormData();
       fd.append("template_id", tid); fd.append("source_key", srcKey);
       if (sheet) fd.append("sheet_name", sheet);
@@ -2743,29 +3849,70 @@
       try {
         const pv = await apiFetch("/api/legacy/preview", { method: "POST", body: fd });
         state.legacyPreview = { ...pv, template_id: tid, source_key: srcKey };
-        const box = document.getElementById("legacy-preview-result");
-        box.classList.remove("hidden");
-        if (pv.is_exact_duplicate_batch) { box.innerHTML = `<div class="alert-box" style="margin:0;">${escapeHtml(pv.message)}</div>`; document.getElementById("legacy-commit-btn").classList.add("hidden"); return; }
-        let html = `<p class="preview-meta">工作表：<strong>${escapeHtml(pv.selected_sheet)}</strong> | 新增 ${pv.new_count} 行 | 跳过 ${pv.matched_count} 行 | 冲突 ${pv.conflict_count} 行</p><table><thead><tr><th>行号</th><th>状态</th><th>业务键</th><th>说明</th><th>裁决</th></tr></thead><tbody>`;
-        pv.rows.forEach((r) => {
-          const lm = LEGACY_STATUS_LABELS[r.diff_status] || { text: r.diff_status, cls: "badge-skip" };
-          const pid = escapeHtml(r.preview_row_id);
-          let dec = r.diff_status === "new_row" ? `<input type="checkbox" class="legacy-new-chk" value="${pid}" checked /> 导入` : "-";
-          if (r.diff_status === "conflict_row") dec = `<select class="legacy-conflict-sel" data-pid="${pid}" data-target="${escapeHtml(r.conflict_target_record_id || "")}"><option value="keep_existing">保留原值</option><option value="overwrite">修订覆写</option><option value="insert_new">作为新行</option></select>`;
-          html += `<tr><td class="num-text">${escapeHtml(r.source_row_no)}</td><td><span class="data-badge ${lm.cls}">${escapeHtml(lm.text)}</span></td><td>${escapeHtml(r.business_key || "")}</td><td>${escapeHtml(r.diff_note || "")}</td><td>${dec}</td></tr>`;
+        state.legacyFilterStatus = "all";
+        state.legacySelectedNewIds = new Set((pv.rows || []).filter((r) => r.diff_status === "new_row").map((r) => r.preview_row_id));
+        state.legacyConflictDecisions = {};
+        (pv.rows || []).filter((r) => r.diff_status === "conflict_row").forEach((r) => {
+          state.legacyConflictDecisions[r.preview_row_id] = {
+            preview_row_id: r.preview_row_id,
+            decision: "keep_existing",
+            target_record_id: r.conflict_target_record_id || null,
+            reason: "网页人工冲突裁决",
+          };
         });
-        box.innerHTML = html + "</tbody></table>";
-        document.getElementById("legacy-commit-btn").classList.remove("hidden");
-      } catch (err) { setFeedbackBanner("ledger-feedback", "旧表预览失败：" + err.message, "error"); showToast(err.message, "error"); }
+        renderLegacyDedupHeader(state.legacyPreview);
+        document.querySelectorAll("#legacy-filter-pills .tpl-filter-pill").forEach((p) => {
+          p.classList.toggle("active", p.dataset.lstatus === "all");
+        });
+        document.getElementById("legacy-goto-step3-btn").disabled = Boolean(pv.is_exact_duplicate_batch);
+        renderLegacyDiffTable();
+        setLegacyStep(2);
+      } catch (err) { showToast("旧表预览失败：" + err.message, "error", 5000); }
     };
+    document.querySelectorAll("#legacy-filter-pills .tpl-filter-pill").forEach((pill) => {
+      pill.onclick = () => {
+        state.legacyFilterStatus = pill.dataset.lstatus || "all";
+        document.querySelectorAll("#legacy-filter-pills .tpl-filter-pill").forEach((p) => p.classList.toggle("active", p === pill));
+        renderLegacyDiffTable();
+      };
+    });
+    document.getElementById("legacy-back-step1-btn").onclick = () => setLegacyStep(1);
+    document.getElementById("legacy-goto-step3-btn").onclick = () => {
+      if (!state.legacyPreview || state.legacyPreview.is_exact_duplicate_batch) return;
+      renderLegacyConfirmSummary();
+      setLegacyStep(3);
+    };
+    document.getElementById("legacy-back-step2-btn").onclick = () => setLegacyStep(2);
     document.getElementById("legacy-commit-btn").onclick = async () => {
       const pv = state.legacyPreview; if (!pv) return;
-      const selectedNew = Array.from(document.querySelectorAll(".legacy-new-chk:checked")).map((e) => e.value);
-      const decisions = Array.from(document.querySelectorAll(".legacy-conflict-sel")).map((s) => ({ preview_row_id: s.dataset.pid, decision: s.value, target_record_id: s.dataset.target || null, reason: "网页人工冲突裁决" }));
+      const selectedNew = Array.from(state.legacySelectedNewIds);
+      const decisions = Object.values(state.legacyConflictDecisions);
       try {
-        const res = await apiFetch("/api/legacy/commit", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ archive_path: pv.archive_path, orig_filename: pv.orig_filename, file_sha256: pv.file_sha256, file_md5: pv.file_md5, template_id: pv.template_id, source_key: pv.source_key, sheet_name: pv.selected_sheet, selected_new_row_ids: selectedNew, conflict_decisions: decisions }) });
-        setFeedbackBanner("ledger-feedback", res.message, "success"); showToast(res.message, "success"); await refreshStatus();
-      } catch (err) { setFeedbackBanner("ledger-feedback", "旧表导入失败：" + err.message, "error"); showToast(err.message, "error"); }
+        const res = await apiFetch("/api/legacy/commit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            archive_path: pv.archive_path,
+            orig_filename: pv.orig_filename,
+            file_sha256: pv.file_sha256,
+            file_md5: pv.file_md5,
+            template_id: pv.template_id,
+            source_key: pv.source_key,
+            sheet_name: pv.selected_sheet,
+            selected_new_row_ids: selectedNew,
+            conflict_decisions: decisions,
+          }),
+        });
+        state.legacyPreview = null;
+        setLegacyStep(1);
+        closeLegacyDrawer();
+        setFeedbackBanner("ledger-feedback", res.message, "success");
+        showToast(res.message, "success", 4500);
+        await refreshStatus();
+        if (document.getElementById("query-template-select")?.value === pv.template_id) {
+          await refreshLedgerDashboard({ refreshOverview: true });
+        }
+      } catch (err) { showToast("旧表导入失败：" + err.message, "error", 5000); }
     };
 
     // 模板中心：模板库搜索筛选、预览弹窗、双入口（上传 + 专用收件目录）与升级保存
@@ -2778,10 +3925,11 @@
       state.templateSearchKeyword = ev.target.value || "";
       renderTemplateLibrary();
     });
-    document.querySelectorAll(".tpl-filter-pill").forEach((pill) => {
+    // 限定作用域至 #view-templates，避免覆盖续记抽屉 #legacy-filter-pills 的筛选点击事件
+    document.querySelectorAll("#view-templates .tpl-filter-pill").forEach((pill) => {
       pill.onclick = () => {
         state.templateFormatFilter = pill.dataset.format || "all";
-        document.querySelectorAll(".tpl-filter-pill").forEach((p) => p.classList.toggle("active", p === pill));
+        document.querySelectorAll("#view-templates .tpl-filter-pill").forEach((p) => p.classList.toggle("active", p === pill));
         renderTemplateLibrary();
       };
     });
@@ -2890,6 +4038,7 @@
   }
 
   (async () => {
+    initThemeController();
     bindEvents();
     try {
       await refreshStatus();

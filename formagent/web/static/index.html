@@ -4,8 +4,25 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>FormAgent · 智能表单与台账对话工作台</title>
+  <!-- 防首屏闪白（FOUC）：在样式表解析前同步读取非敏感外观偏好并立即写入主题与底色；绝不存储密钥或业务数据 -->
+  <script>
+    (function () {
+      var pref = "system";
+      try {
+        var saved = window.localStorage.getItem("formagent_theme");
+        if (saved === "light" || saved === "dark" || saved === "system") pref = saved;
+      } catch (e) {}
+      var isDark = pref === "dark" || (pref === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      var resolved = isDark ? "dark" : "light";
+      var root = document.documentElement;
+      root.dataset.theme = resolved;
+      root.dataset.themePref = pref;
+      root.style.colorScheme = resolved;
+      root.style.backgroundColor = isDark ? "#0b0b0d" : "#f2f2f7";
+    })();
+  </script>
   <!-- 附加版本号防止浏览器命中旧静态资源缓存 -->
-  <link rel="stylesheet" href="/static/styles.css?v=20261220v2j" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261220v2n" />
 </head>
 <body>
   <div class="app-shell">
@@ -36,11 +53,17 @@
       <div class="sidebar-section-title">历史对话</div>
       <div id="session-list" class="session-list" role="list"></div>
 
-      <!-- 底部管理入口：完整保留台账续记、模板中心与模型设置 -->
+      <!-- 底部管理入口：完整保留台账续记、模板中心、外观切换与模型设置 -->
       <div class="sidebar-footer">
         <button id="nav-chat-btn" class="sidebar-nav-btn active" data-view="chat" type="button">对话工作台</button>
         <button id="nav-ledger-btn" class="sidebar-nav-btn" data-view="ledger" type="button">台账与续记</button>
         <button id="nav-templates-btn" class="sidebar-nav-btn" data-view="templates" type="button">模板中心</button>
+        <!-- Apple 风格三段外观模式切换控件（浅色 / 深色 / 跟随系统） -->
+        <div id="theme-segmented" class="theme-segmented" role="radiogroup" aria-label="外观模式">
+          <button type="button" class="theme-seg-btn" role="radio" data-theme-choice="light" aria-checked="false">浅色</button>
+          <button type="button" class="theme-seg-btn" role="radio" data-theme-choice="dark" aria-checked="false">深色</button>
+          <button type="button" class="theme-seg-btn" role="radio" data-theme-choice="system" aria-checked="true">跟随系统</button>
+        </div>
         <button id="open-llm-drawer-btn" class="sidebar-mode-btn" type="button">
           <span id="sidebar-mode-dot" class="status-dot dot-offline"></span>
           <span id="sidebar-mode-label">本地离线 · 模型配置</span>
@@ -136,34 +159,98 @@
         </div>
       </section>
 
-      <!-- ==================== 视图 2：台账与续记（完整保留既有功能） ==================== -->
+      <!-- ==================== 视图 2：台账与续记（Apple 日历/健康风格清晰层次） ==================== -->
       <section id="view-ledger" class="view-panel view-manage">
-        <div class="manage-container">
+        <div class="manage-container ledger-container">
           <div id="ledger-feedback" class="feedback-banner hidden" role="status"></div>
 
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <h2>共享台账查询与导出</h2>
-                <p class="card-desc">网页筛选、对话查账与导出报表共用同一套受控只读查询引擎。</p>
-              </div>
-              <div id="ledger-subtabs" class="ledger-subtabs hidden" role="tablist" aria-label="台账视图切换">
-                <button id="ledger-tab-active" class="ledger-subtab active" type="button" role="tab" aria-selected="true">已确认台账</button>
-                <button id="ledger-tab-deleted" class="ledger-subtab" type="button" role="tab" aria-selected="false">
-                  已删除（回收站）<span id="deleted-count-badge" class="subtab-count hidden">0</span>
-                </button>
-              </div>
+          <!-- 顶部清晰头栏：大标题 + 模板切换 + 右上主操作「续记 Excel」 -->
+          <div class="ledger-hero-header">
+            <div class="ledger-hero-title-group">
+              <h1 class="ledger-hero-title">台账与续记</h1>
+              <label class="ledger-tpl-picker" aria-label="选择台账模板">
+                <select id="query-template-select"></select>
+              </label>
             </div>
-            <div id="ledger-delete-compat-note" class="muted hidden" style="margin:-4px 0 8px;">当前运行的后台服务暂未加载台账删除接口，删除与回收站功能已自动隐藏；后台服务更新重启后自动启用。</div>
+            <div class="ledger-hero-actions">
+              <button id="open-legacy-drawer-btn" class="btn btn-primary" type="button">续记 Excel</button>
+            </div>
+          </div>
 
-            <div id="ledger-active-pane">
-            <div class="grid-4">
-              <label class="field-label">台账模板<select id="query-template-select"></select></label>
-              <label class="field-label">开始日期<input type="date" id="query-date-from" /></label>
-              <label class="field-label">结束日期<input type="date" id="query-date-to" /></label>
-              <label class="field-label">关键词（项目/品名/供应商）<input type="text" id="query-keyword" placeholder="例如：螺纹钢" /></label>
+          <!-- Apple 风格时间分段控件（全部 / 本月 / 近30天 / 上月 / 自定义） -->
+          <div class="ledger-time-bar">
+            <div id="ledger-time-seg" class="ledger-time-seg" role="radiogroup" aria-label="时间范围筛选">
+              <button type="button" class="ledger-time-btn active" role="radio" data-range="all" aria-checked="true">全部</button>
+              <button type="button" class="ledger-time-btn" role="radio" data-range="this_month" aria-checked="false">本月</button>
+              <button type="button" class="ledger-time-btn" role="radio" data-range="last_30d" aria-checked="false">近30天</button>
+              <button type="button" class="ledger-time-btn" role="radio" data-range="last_month" aria-checked="false">上月</button>
+              <button type="button" class="ledger-time-btn" role="radio" data-range="custom" aria-checked="false">自定义</button>
             </div>
+            <div id="ledger-custom-date-row" class="ledger-custom-date-row hidden">
+              <input type="date" id="query-date-from" aria-label="开始日期" />
+              <span class="ledger-date-sep">至</span>
+              <input type="date" id="query-date-to" aria-label="结束日期" />
+              <button id="ledger-apply-custom-date-btn" class="btn btn-secondary btn-sm" type="button">应用</button>
+            </div>
+          </div>
+
+          <!-- 视觉中心：唯一一块宽分析面板（左核心摘要 + 右蓝色趋势柱图 + 底紧凑分类排行条） -->
+          <div class="ledger-hero-panel">
+            <div id="query-version-warning" class="alert-box hidden" style="margin:0 0 14px;"></div>
+
+            <div class="ledger-analytics-grid">
+              <!-- 左：核心指标摘要（有金额显示已知总金额，无金额/全缺价/不兼容版本自动切换为笔数，绝不虚构 0） -->
+              <div id="ledger-hero-summary" class="ledger-hero-summary">
+                <div class="ledger-stat-eyebrow">正在加载台账统计...</div>
+                <div class="ledger-stat-value num-text">—</div>
+              </div>
+
+              <!-- 右：蓝色趋势柱图（自动按日/按月聚合，支持点击/键盘/触控筛选） -->
+              <div class="ledger-chart-col">
+                <div class="ledger-chart-head">
+                  <span id="ledger-chart-title" class="ledger-chart-title">趋势分布</span>
+                  <span id="ledger-chart-hint" class="ledger-chart-hint">点击或按 Enter 筛选</span>
+                </div>
+                <div id="ledger-trend-chart" class="ledger-trend-chart" aria-label="台账趋势柱状图"></div>
+                <div id="ledger-chart-scroll-hint" class="ledger-chart-scroll-hint hidden" aria-live="polite"></div>
+              </div>
+            </div>
+
+            <!-- 底部：紧凑分类排行条（自适应模板字段，支持点击/键盘/触控联动筛选） -->
+            <div id="ledger-ranking-section" class="ledger-ranking-section hidden">
+              <div class="ledger-ranking-head">
+                <span id="ledger-ranking-title" class="ledger-ranking-title">分类构成</span>
+                <span class="ledger-chart-hint">点击分类条联动筛选</span>
+              </div>
+              <div id="ledger-category-ranking" class="ledger-category-ranking"></div>
+            </div>
+
+            <!-- 可清除条件胶囊条（与下方清单、明细表及导出报表共用同一套 effectiveQuerySpec） -->
+            <div id="ledger-active-chips" class="ledger-active-chips hidden" aria-label="已生效筛选条件"></div>
+          </div>
+
+          <!-- 下方清单工具行：视图切换 + 更多筛选 + 导出 -->
+          <div class="ledger-list-toolbar">
+            <div class="ledger-list-tabs" role="tablist" aria-label="台账视图切换">
+              <button id="ledger-tab-grouped" class="ledger-list-tab active" type="button" role="tab" aria-selected="true">日期清单</button>
+              <button id="ledger-tab-items" class="ledger-list-tab" type="button" role="tab" aria-selected="false">明细表</button>
+              <button id="ledger-tab-deleted" class="ledger-list-tab hidden" type="button" role="tab" aria-selected="false">
+                回收站<span id="deleted-count-badge" class="subtab-count hidden">0</span>
+              </button>
+            </div>
+            <div class="ledger-list-actions">
+              <button id="toggle-ledger-more-filters" class="btn btn-ghost btn-sm" type="button" aria-expanded="false">更多筛选</button>
+              <button id="export-continuous-btn" class="btn btn-secondary btn-sm" type="button">导出连续台账</button>
+              <button id="export-filtered-btn" class="btn btn-secondary btn-sm" type="button">导出筛选报表</button>
+            </div>
+          </div>
+
+          <div id="ledger-delete-compat-note" class="muted hidden" style="margin:-4px 0 8px;">当前运行的后台服务暂未加载台账删除接口，回收站与删除按钮已自动隐藏；后台服务更新重启后自动启用。</div>
+
+          <!-- 折叠式高级筛选条（不占首页首屏视觉重心） -->
+          <div id="ledger-more-filters-panel" class="ledger-more-filters hidden">
             <div class="grid-4">
+              <label class="field-label">关键词（主体/品名/供应商）<input type="text" id="query-keyword" placeholder="例如：差旅、螺纹钢" /></label>
               <label class="field-label">数据来源
                 <select id="query-source-type">
                   <option value="">全部来源</option>
@@ -174,58 +261,39 @@
               </label>
               <label class="field-label">筛选字段<select id="query-custom-key"><option value="">全部字段</option></select></label>
               <label class="field-label">字段包含文本<input type="text" id="query-custom-val" placeholder="输入关键词匹配选中字段" /></label>
-              <label class="field-label">视图模式
-                <select id="query-view-mode">
-                  <option value="records">单据汇总视图（去重）</option>
-                  <option value="line_items">匹配明细视图</option>
-                </select>
-              </label>
             </div>
-            <div class="actions">
-              <button id="query-run-btn" class="btn btn-primary" type="button">执行查询</button>
-              <button id="query-clear-btn" class="btn btn-ghost" type="button">清空筛选</button>
-              <button id="export-continuous-btn" class="btn btn-secondary" type="button">下载标准连续台账全量副本 (.xlsx)</button>
-              <button id="export-filtered-btn" class="btn btn-secondary" type="button">下载筛选双 Sheet 报表 (.xlsx)</button>
-            </div>
-            <div id="query-summary-box" class="summary-bar hidden"></div>
-            <div id="query-version-warning" class="alert-box hidden"></div>
-            <div id="query-results-table" class="table-wrap">
-              <div class="empty-state"><p>点击「执行查询」查看已入账记录。</p></div>
-            </div>
-            </div>
-
-            <div id="ledger-deleted-pane" class="hidden">
-              <div class="actions" style="margin-top:0;">
-                <label class="field-label" style="margin:0;min-width:220px;">按模板筛选
-                  <select id="deleted-template-filter"><option value="">全部模板</option></select>
-                </label>
-                <button id="deleted-refresh-btn" class="btn btn-secondary btn-sm" type="button" style="align-self:flex-end;">刷新已删除列表</button>
-              </div>
-              <p class="muted" style="margin-top:8px;">已删除单据保留原件、编号与审计记录，不计入任何新查询、统计与导出；点击「恢复」后立即精确计入一次。</p>
-              <div id="deleted-records-table" class="table-wrap">
-                <div class="empty-state"><p>暂无已删除单据。</p></div>
-              </div>
+            <div class="actions" style="margin-top:6px;">
+              <button id="query-run-btn" class="btn btn-primary btn-sm" type="button">应用筛选</button>
+              <button id="query-clear-btn" class="btn btn-ghost btn-sm" type="button">清空全部筛选</button>
             </div>
           </div>
 
-          <div class="card">
-            <div class="card-head">
-              <div>
-                <h2>旧 Excel 导入续记与冲突裁决</h2>
-                <p class="card-desc">只读封存历史旧表原件，自动识别新增行、重复行与差异冲突，确认后才入库。</p>
-              </div>
+          <!-- 视图 1：日期分组简洁清单（默认，Apple 日历/健康清单感） -->
+          <div id="ledger-grouped-pane" class="ledger-pane">
+            <div id="ledger-grouped-list" class="ledger-grouped-list">
+              <div class="empty-state"><p>正在加载已入账单据...</p></div>
             </div>
-            <div class="grid-4">
-              <label class="field-label">目标台账模板<select id="legacy-template-select"></select></label>
-              <label class="field-label">来源标识名称<input type="text" id="legacy-source-key" value="现场旧台账" placeholder="例如：现场旧台账" /></label>
-              <label class="field-label">工作表名（可选）<input type="text" id="legacy-sheet-name" placeholder="默认首个工作表" /></label>
-              <label class="field-label">选择 .xlsx 原件<input type="file" id="legacy-file-input" accept=".xlsx" /></label>
+          </div>
+
+          <!-- 视图 2：匹配明细表视图（与汇总/导出 100% 共用 effectiveQuerySpec） -->
+          <div id="ledger-items-pane" class="ledger-pane hidden">
+            <div id="query-results-table" class="table-wrap" style="margin-top:0;">
+              <div class="empty-state"><p>暂无匹配明细。</p></div>
             </div>
-            <div class="actions">
-              <button id="legacy-preview-btn" class="btn btn-primary btn-sm" type="button">封存原件并预览比对</button>
-              <button id="legacy-commit-btn" class="btn btn-secondary btn-sm hidden" type="button">确认导入选中行与裁决</button>
+          </div>
+
+          <!-- 视图 3：已删除回收站视图 -->
+          <div id="ledger-deleted-pane" class="ledger-pane hidden">
+            <div class="actions" style="margin-top:0;margin-bottom:8px;">
+              <label class="field-label" style="margin:0;min-width:220px;">按模板筛选
+                <select id="deleted-template-filter"><option value="">全部模板</option></select>
+              </label>
+              <button id="deleted-refresh-btn" class="btn btn-secondary btn-sm" type="button" style="align-self:flex-end;">刷新回收站</button>
             </div>
-            <div id="legacy-preview-result" class="table-wrap hidden"></div>
+            <p class="muted" style="margin:0 0 8px;">已删除单据保留原件、编号与审计记录，不计入任何新查询、统计与导出；点击「恢复」后立即精确计入一次。</p>
+            <div id="deleted-records-table" class="table-wrap" style="margin-top:0;">
+              <div class="empty-state"><p>暂无已删除单据。</p></div>
+            </div>
           </div>
         </div>
       </section>
@@ -448,6 +516,69 @@
   <div id="tpl-preview-modal-backdrop" class="modal-backdrop hidden"></div>
   <div id="tpl-preview-modal" class="detail-modal tpl-preview-modal hidden" role="dialog" aria-modal="true" aria-label="模板版式预览"></div>
 
-  <script src="/static/app.js?v=20261220v2k"></script>
+  <!-- 分步「续记 Excel」侧滑抽屉（1.选择旧表 → 2.差异核对 → 3.人工确认入账；绝不自动入库） -->
+  <div id="legacy-drawer-backdrop" class="modal-backdrop hidden"></div>
+  <aside id="legacy-import-drawer" class="side-drawer legacy-drawer hidden" role="dialog" aria-modal="true" aria-label="分步续记 Excel">
+    <div class="drawer-head">
+      <div>
+        <h3>分步续记 Excel</h3>
+        <p class="drawer-desc">原件只读封存不修改，须经人工核对差异并显式确认后才会写入台账。</p>
+      </div>
+      <button id="close-legacy-drawer-btn" class="btn btn-ghost btn-sm" type="button">收起 (Esc)</button>
+    </div>
+
+    <!-- 3 步进度指示器 -->
+    <div class="legacy-stepper" aria-label="续记步骤">
+      <div class="legacy-step active" data-step="1"><span class="legacy-step-num">1</span><span>选择旧表</span></div>
+      <div class="legacy-step-line"></div>
+      <div class="legacy-step" data-step="2"><span class="legacy-step-num">2</span><span>差异核对</span></div>
+      <div class="legacy-step-line"></div>
+      <div class="legacy-step" data-step="3"><span class="legacy-step-num">3</span><span>确认入账</span></div>
+    </div>
+
+    <!-- 步骤 1：选择模板、来源与 .xlsx 原件 -->
+    <div id="legacy-step-1" class="legacy-step-panel">
+      <div class="grid-2">
+        <label class="field-label">目标台账模板<select id="legacy-template-select"></select></label>
+        <label class="field-label">来源标识名称<input type="text" id="legacy-source-key" value="现场旧台账" placeholder="例如：现场旧台账" /></label>
+      </div>
+      <div class="grid-2">
+        <label class="field-label">工作表名（可选）<input type="text" id="legacy-sheet-name" placeholder="默认首个工作表" /></label>
+        <label class="field-label">选择 .xlsx 原件<input type="file" id="legacy-file-input" accept=".xlsx" /></label>
+      </div>
+      <div class="actions" style="justify-content:flex-end;margin-top:14px;">
+        <button id="legacy-preview-btn" class="btn btn-primary" type="button">封存原件并核对差异</button>
+      </div>
+    </div>
+
+    <!-- 步骤 2：新增 / 重复 / 冲突差异核对（完整业务内容 + 无业务键明示 + 冲突逐字段对比） -->
+    <div id="legacy-step-2" class="legacy-step-panel hidden">
+      <div id="legacy-dedup-warning" class="alert-box hidden" style="margin:0 0 10px;"></div>
+      <div id="legacy-skip-meta" class="muted hidden" style="margin:-4px 0 10px;"></div>
+      <div id="legacy-diff-counts" class="legacy-diff-counts"></div>
+      <div id="legacy-filter-pills" class="tpl-format-pills" role="group" aria-label="按差异状态筛选" style="margin:10px 0;">
+        <button type="button" class="tpl-filter-pill active" data-lstatus="all">全部</button>
+        <button type="button" class="tpl-filter-pill" data-lstatus="new_row">新增</button>
+        <button type="button" class="tpl-filter-pill" data-lstatus="skip">重复跳过</button>
+        <button type="button" class="tpl-filter-pill" data-lstatus="conflict_row">冲突待裁决</button>
+      </div>
+      <div id="legacy-preview-result" class="legacy-preview-scroll"></div>
+      <div class="actions" style="justify-content:space-between;margin-top:14px;">
+        <button id="legacy-back-step1-btn" class="btn btn-secondary" type="button">← 重新选文件</button>
+        <button id="legacy-goto-step3-btn" class="btn btn-primary" type="button">下一步：确认入账</button>
+      </div>
+    </div>
+
+    <!-- 步骤 3：人工最终核对摘要与显式确认 -->
+    <div id="legacy-step-3" class="legacy-step-panel hidden">
+      <div id="legacy-confirm-summary" class="legacy-confirm-summary"></div>
+      <div class="actions" style="justify-content:space-between;margin-top:16px;">
+        <button id="legacy-back-step2-btn" class="btn btn-secondary" type="button">← 返回调整裁决</button>
+        <button id="legacy-commit-btn" class="btn btn-primary" type="button">确认续记入账</button>
+      </div>
+    </div>
+  </aside>
+
+  <script src="/static/app.js?v=20261220v2n"></script>
 </body>
 </html>
