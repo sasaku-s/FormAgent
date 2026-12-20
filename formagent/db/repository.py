@@ -305,15 +305,32 @@ class FormRepository:
         spec_json = spec.model_dump_json()
         aliases_json = json.dumps(aliases, ensure_ascii=False)
 
+        # 统一去除模板名称首尾空白，供新建与升级重名校验及入库复用
+        clean_name = (name or "").strip()
+
         with self.db.write_transaction() as conn:
             if template_id:
                 # 校验待更新模板是否存在
                 existing = conn.execute(
-                    "SELECT template_id FROM templates WHERE template_id = ?",
+                    "SELECT template_id, name, file_type FROM templates WHERE template_id = ?",
                     (template_id,),
                 ).fetchone()
                 if not existing:
                     raise ValueError(f"未找到模板：{template_id}")
+                # 严禁跨格式升级（如将 .docx 挂到 .xlsx 模板下），避免历史版本口径与渲染逻辑错配
+                if str(existing["file_type"] or "").lower() != str(spec.file_type or "").lower():
+                    raise ValueError(
+                        f"不允许跨格式升级模板（原模板为 .{existing['file_type']}，当前文件为 .{spec.file_type}），请另存为新模板。"
+                    )
+                # 升级改名时同样阻止与其他启用模板发生重名撞车
+                dup_other = conn.execute(
+                    "SELECT template_id, name FROM templates WHERE is_active = 1 AND TRIM(name) = ? AND template_id != ?",
+                    (clean_name, template_id),
+                ).fetchone()
+                if dup_other:
+                    raise ValueError(
+                        f"已存在其他同名模板「{dup_other['name']}」，无法升级改名为该名称，请更换名称或选择对应模板升级。"
+                    )
                 tid = template_id
                 # 计算递增版本号（max(version_no) + 1），历史版本保持不可变
                 row = conn.execute(
@@ -323,7 +340,6 @@ class FormRepository:
                 version_no = int(row["max_no"]) + 1
             else:
                 # 防止静默重名：新建模板时检查是否已存在同名启用模板
-                clean_name = (name or "").strip()
                 dup_name = conn.execute(
                     "SELECT template_id, name FROM templates WHERE is_active = 1 AND TRIM(name) = ?",
                     (clean_name,),
@@ -365,7 +381,7 @@ class FormRepository:
                     current_version_id = ?, updated_at = ?
                 WHERE template_id = ?
                 """,
-                (name, aliases_json, spec.ledger_mode, description, vid, now, tid),
+                (clean_name, aliases_json, spec.ledger_mode, description, vid, now, tid),
             )
 
             # 记录审计日志

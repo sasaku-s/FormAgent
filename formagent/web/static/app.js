@@ -2029,7 +2029,11 @@
     const isAdd = state.templateSubView === "add";
     document.getElementById("tpl-library-view")?.classList.toggle("hidden", isAdd);
     document.getElementById("tpl-add-view")?.classList.toggle("hidden", !isAdd);
-    if (!isAdd) return;
+    if (!isAdd) {
+      // 返回模板库时清空添加/扫描页残留的反馈横幅，避免误导用户
+      setFeedbackBanner("tpl-feedback", "");
+      return;
+    }
 
     const titleEl = document.getElementById("tpl-add-view-title");
     if (titleEl) titleEl.textContent = titleText || (state.editingTemplateId ? "调整模板绑定与升级新版本" : "添加模板与字段绑定");

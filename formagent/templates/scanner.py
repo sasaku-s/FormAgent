@@ -698,6 +698,18 @@ def scan_template_file(
     # 只读封存原模板文件
     archived_path, orig_sha256, _ = archive_readonly_file(temp_upload_path, templates_dir, orig_filename)
 
-    if ext == ".xlsx":
-        return _scan_xlsx(archived_path, orig_sha256)
-    return _scan_docx(archived_path, orig_sha256)
+    try:
+        if ext == ".xlsx":
+            return _scan_xlsx(archived_path, orig_sha256)
+        return _scan_docx(archived_path, orig_sha256)
+    except Exception:
+        # 扫描失败（如文件损坏或非合法 OOXML 包）时解除只读位并立即清理孤儿封存副本，绝不留垃圾文件
+        try:
+            os.chmod(archived_path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        try:
+            archived_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
