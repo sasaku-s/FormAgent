@@ -322,6 +322,16 @@ class FormRepository:
                 ).fetchone()
                 version_no = int(row["max_no"]) + 1
             else:
+                # 防止静默重名：新建模板时检查是否已存在同名启用模板
+                clean_name = (name or "").strip()
+                dup_name = conn.execute(
+                    "SELECT template_id, name FROM templates WHERE is_active = 1 AND TRIM(name) = ?",
+                    (clean_name,),
+                ).fetchone()
+                if dup_name:
+                    raise ValueError(
+                        f"已存在同名模板「{dup_name['name']}」，请修改名称另存为新模板，或在保存区选择将其升级为该模板的新版本。"
+                    )
                 # 新建模板主记录，初始版本号设为 1
                 tid = f"tpl_{uuid.uuid4().hex[:12]}"
                 version_no = 1
@@ -332,7 +342,7 @@ class FormRepository:
                         description, current_version_id, is_active, created_at, updated_at
                     ) VALUES (?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)
                     """,
-                    (tid, name, aliases_json, spec.file_type, spec.ledger_mode, description, now, now),
+                    (tid, clean_name, aliases_json, spec.file_type, spec.ledger_mode, description, now, now),
                 )
 
             # 插入不可变新版本快照
@@ -475,6 +485,161 @@ class FormRepository:
             "spec": TemplateSpec.model_validate_json(row["spec_json"]),
             "created_at": row["created_at"],
         }
+
+    def list_template_versions(self, template_id: str) -> list[dict[str, Any]]:
+        """
+        按版本号倒序返回指定模板的全部不可变历史版本元数据。
+
+        参数：
+            template_id: 模板 ID。
+
+        返回值：
+            版本信息字典列表（含 is_current、header_count、detail_count）。
+        """
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT v.version_id, v.template_id, v.version_no, v.orig_file_path,
+                       v.orig_file_sha256, v.schema_compatibility_key, v.spec_json,
+                       v.created_at, t.current_version_id
+                FROM template_versions v
+                JOIN templates t ON t.template_id = v.template_id
+                WHERE v.template_id = ?
+                ORDER BY v.version_no DESC
+                """,
+                (template_id,),
+            ).fetchall()
+
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            spec_obj = json.loads(r["spec_json"]) if r["spec_json"] else {}
+            dt = spec_obj.get("detail_table") or {}
+            out.append(
+                {
+                    "version_id": r["version_id"],
+                    "version_no": int(r["version_no"]),
+                    "orig_file_path": r["orig_file_path"],
+                    "orig_file_sha256": r["orig_file_sha256"],
+                    "schema_compatibility_key": r["schema_compatibility_key"],
+                    "created_at": r["created_at"],
+                    "is_current": r["version_id"] == r["current_version_id"],
+                    "header_count": len(spec_obj.get("header_fields") or []),
+                    "detail_count": len(dt.get("columns") or []) if dt.get("enabled") else 0,
+                }
+            )
+        return out
+
+    def find_duplicate_templates(
+        self,
+        name: str | None = None,
+        orig_file_sha256: str | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """
+        按模板名称或原件 SHA-256 查找库中已存在的启用模板（用于防静默重名与重复内容提醒）。
+
+        参数：
+            name: 待校验模板名称（精确去空白匹配）。
+            orig_file_sha256: 待校验原件 SHA-256 摘要。
+
+        返回值：
+            包含 by_name 与 by_sha256 两个列表的字典。
+        """
+        by_name: list[dict[str, Any]] = []
+        by_sha256: list[dict[str, Any]] = []
+        clean_name = (name or "").strip()
+        clean_sha = (orig_file_sha256 or "").strip().lower()
+
+        with self.db.read_connection() as conn:
+            if clean_name:
+                rows = conn.execute(
+                    """
+                    SELECT t.template_id, t.name, t.file_type, t.ledger_mode,
+                           v.version_id, v.version_no
+                    FROM templates t
+                    LEFT JOIN template_versions v ON t.current_version_id = v.version_id
+                    WHERE t.is_active = 1 AND TRIM(t.name) = ?
+                    ORDER BY t.updated_at DESC
+                    """,
+                    (clean_name,),
+                ).fetchall()
+                by_name = [
+                    {
+                        "template_id": r["template_id"],
+                        "name": r["name"],
+                        "file_type": r["file_type"],
+                        "ledger_mode": r["ledger_mode"],
+                        "version_id": r["version_id"],
+                        "version_no": int(r["version_no"] or 0),
+                    }
+                    for r in rows
+                ]
+
+            if clean_sha:
+                rows = conn.execute(
+                    """
+                    SELECT t.template_id, t.name, t.file_type, t.ledger_mode,
+                           v.version_id, v.version_no,
+                           (v.version_id = t.current_version_id) AS is_current
+                    FROM template_versions v
+                    JOIN templates t ON t.template_id = v.template_id
+                    WHERE t.is_active = 1 AND LOWER(v.orig_file_sha256) = ?
+                    ORDER BY is_current DESC, v.version_no DESC
+                    """,
+                    (clean_sha,),
+                ).fetchall()
+                # 按 template_id 去重，优先保留最新版本信息供前端一键升级提示
+                seen_tids: set[str] = set()
+                for r in rows:
+                    tid = r["template_id"]
+                    if tid in seen_tids:
+                        continue
+                    seen_tids.add(tid)
+                    by_sha256.append(
+                        {
+                            "template_id": tid,
+                            "name": r["name"],
+                            "file_type": r["file_type"],
+                            "ledger_mode": r["ledger_mode"],
+                            "version_id": r["version_id"],
+                            "version_no": int(r["version_no"] or 0),
+                            "is_current": bool(r["is_current"]),
+                        }
+                    )
+
+        return {"by_name": by_name, "by_sha256": by_sha256}
+
+    def get_template_sha_map(self) -> dict[str, list[dict[str, Any]]]:
+        """
+        构建启用模板全部历史与当前版本 orig_file_sha256 -> 模板简要信息映射（供收件目录标重）。
+        """
+        sha_map: dict[str, list[dict[str, Any]]] = {}
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT t.template_id, t.name, v.version_no, v.orig_file_sha256,
+                       (v.version_id = t.current_version_id) AS is_current
+                FROM template_versions v
+                JOIN templates t ON t.template_id = v.template_id
+                WHERE t.is_active = 1
+                ORDER BY is_current DESC, v.version_no DESC
+                """
+            ).fetchall()
+        for r in rows:
+            sha = str(r["orig_file_sha256"] or "").lower()
+            if not sha:
+                continue
+            bucket = sha_map.setdefault(sha, [])
+            if any(item["template_id"] == r["template_id"] for item in bucket):
+                continue
+            bucket.append(
+                {
+                    "template_id": r["template_id"],
+                    "name": r["name"],
+                    "version_no": int(r["version_no"] or 0),
+                    "is_current": bool(r["is_current"]),
+                }
+            )
+        return sha_map
 
     # ---------- 3.3 明细与字段规范化写入辅助 ----------
     def _insert_items_and_field_values(

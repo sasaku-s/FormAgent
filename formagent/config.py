@@ -115,6 +115,7 @@ class Settings:
         data_dir: 持久化数据根目录。
         db_path: SQLite 主台账数据库文件路径。
         templates_dir: 原模板只读封存目录。
+        template_inbox_dir: 专用模板待导入收件目录（与只读封存目录严格分离）。
         imports_dir: 旧 Excel 原件只读封存目录。
         exports_dir: 导出文件总目录。
         generated_dir: 正式单笔回填文件目录。
@@ -134,6 +135,7 @@ class Settings:
     data_dir: Path
     db_path: Path
     templates_dir: Path
+    template_inbox_dir: Path
     imports_dir: Path
     exports_dir: Path
     generated_dir: Path
@@ -159,11 +161,12 @@ class Settings:
         返回值：
             None。
         """
-        # 依次创建数据库父目录、模板封存目录、导入目录与各类导出目录
+        # 依次创建数据库父目录、模板封存目录、专用收件目录、导入目录与各类导出目录
         for target in (
             self.data_dir,
             self.db_path.parent,
             self.templates_dir,
+            self.template_inbox_dir,
             self.imports_dir,
             self.exports_dir,
             self.generated_dir,
@@ -207,11 +210,20 @@ def load_settings(data_dir_override: str | Path | None = None) -> Settings:
     except ValueError:
         llm_timeout = 20.0
 
+    # 解析专用模板待导入收件目录（默认位于 data_dir/template_inbox，支持环境变量独立覆盖）
+    raw_inbox_dir = (os.environ.get("FORMAGENT_TEMPLATE_INBOX_DIR") or "").strip()
+    template_inbox_dir = (
+        Path(raw_inbox_dir).expanduser().resolve()
+        if raw_inbox_dir
+        else (data_dir / "template_inbox")
+    )
+
     # 构建并返回只读配置对象
     return Settings(
         data_dir=data_dir,
         db_path=data_dir / "formagent.db",
         templates_dir=data_dir / "templates",
+        template_inbox_dir=template_inbox_dir,
         imports_dir=data_dir / "imports",
         exports_dir=exports_dir,
         generated_dir=exports_dir / "generated",

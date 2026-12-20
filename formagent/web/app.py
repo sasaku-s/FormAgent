@@ -90,6 +90,17 @@ from formagent.templates.exporter import (  # 连续台账与筛选导出
     export_continuous_ledger_xlsx,
     export_filtered_report_xlsx,
 )
+from formagent.templates.inbox import (  # 专用模板收件目录安全护栏与清单
+    MAX_TEMPLATE_FILE_BYTES,
+    MAX_TEMPLATE_FILE_MB,
+    list_inbox_files,
+    validate_inbox_file_path,
+)
+from formagent.templates.preview import (  # 模板真实版式预览与轻量缩略图缓存
+    build_docx_layout_preview,
+    build_xlsx_layout_preview,
+    get_cached_template_preview,
+)
 from formagent.templates.renderer import (  # 保真回填与文件校验
     CapacityExceededError,
     MixedUnitFormulaError,
@@ -112,6 +123,12 @@ class _PreviewRenderReq(BaseModel):
     spec: TemplateSpec
     header: dict[str, Any] = {}
     items: list[dict[str, Any]] = []
+
+
+class _ScanInboxReq(BaseModel):
+    """从专用收件目录安全扫描模板请求体。"""
+
+    path: str
 
 
 class _RuntimeLlmConfigReq(BaseModel):
@@ -787,27 +804,167 @@ def create_app(
             }
 
     # ---------- 3.2 模板中心接口 ----------
+    def _enrich_scan_response(
+        scan_res: Any,
+        repo: FormRepository,
+        source_label: str,
+        source_path_display: str | None = None,
+    ) -> dict[str, Any]:
+        """为上传或收件目录扫描结果统一叠加完整版式预览、重名/同内容查重与来源标识。"""
+        payload = scan_res.model_dump()
+        archived_fp = Path(scan_res.archived_path)
+        try:
+            layout_preview = (
+                build_xlsx_layout_preview(archived_fp, scan_res.suggested_spec)
+                if scan_res.file_type == "xlsx"
+                else build_docx_layout_preview(archived_fp, scan_res.suggested_spec)
+            )
+        except Exception as exc:
+            layout_preview = {
+                "file_type": scan_res.file_type,
+                "fallback": True,
+                "warning": f"版式预览生成失败（{type(exc).__name__}），可继续查看字段结构。",
+            }
+        dup_matches = repo.find_duplicate_templates(orig_file_sha256=scan_res.orig_file_sha256)
+        payload["layout_preview"] = layout_preview
+        payload["duplicate_matches"] = dup_matches
+        payload["source_label"] = source_label
+        if source_path_display:
+            payload["inbox_source_path"] = source_path_display
+        return payload
+
     @app.get("/api/templates")
     def api_list_templates() -> dict[str, Any]:
-        """列出所有启用的模板及当前版本。"""
+        """列出所有启用的模板及当前版本，增量附带版式缩略图、版本数与字段统计。"""
         repo: FormRepository = state["repo"]
-        return {"templates": repo.list_templates(include_inactive=False)}
+        items = repo.list_templates(include_inactive=False)
+        enriched: list[dict[str, Any]] = []
+        for tpl in items:
+            raw_spec = tpl.get("spec")
+            spec_obj = TemplateSpec.model_validate(raw_spec) if raw_spec else None
+            preview, file_readable, warn = get_cached_template_preview(
+                tpl.get("orig_file_path"),
+                str(tpl.get("file_type") or "xlsx"),
+                tpl.get("orig_file_sha256"),
+                spec_obj,
+            )
+            versions = repo.list_template_versions(tpl["template_id"])
+            hdr_cnt = len(spec_obj.header_fields) if spec_obj else 0
+            det_cnt = len(spec_obj.detail_table.columns) if (spec_obj and spec_obj.detail_table.enabled) else 0
+            enriched.append(
+                {
+                    **tpl,
+                    "thumbnail": preview.get("thumbnail"),
+                    "version_count": len(versions) or (1 if tpl.get("version_no") else 0),
+                    "header_count": hdr_cnt,
+                    "detail_count": det_cnt,
+                    "file_readable": file_readable,
+                    "preview_warning": warn,
+                }
+            )
+        return {"templates": enriched}
+
+    @app.get("/api/templates/inbox")
+    def api_list_template_inbox() -> dict[str, Any]:
+        """只读列举专用收件目录内的合法待导入模板文件（主动跳过链接与重解析点）。"""
+        s: Settings = state["settings"]
+        repo: FormRepository = state["repo"]
+        s.template_inbox_dir.mkdir(parents=True, exist_ok=True)
+        sha_map = repo.get_template_sha_map()
+        return list_inbox_files(s.template_inbox_dir, existing_sha_map=sha_map)
+
+    @app.post("/api/templates/scan-inbox")
+    def api_scan_template_from_inbox(req: _ScanInboxReq, request: Request) -> dict[str, Any]:
+        """
+        从专用收件目录安全读取并只读封存模板副本后返回扫描与版式预览结果。
+
+        安全保证：
+            - 受 _assert_local_same_origin(request) 保护，防跨站触发本机扫描；
+            - validate_inbox_file_path 严格拒绝越界、UNC、设备路径、ADS 与符号链接/Junction；
+            - 绝不修改或删除收件目录原件，绝不自动入库保存。
+        """
+        _assert_local_same_origin(request)
+        s: Settings = state["settings"]
+        repo: FormRepository = state["repo"]
+        try:
+            safe_path = validate_inbox_file_path(req.path, s.template_inbox_dir)
+            scan_res = scan_template_file(safe_path, safe_path.name, s.templates_dir)
+            return _enrich_scan_response(scan_res, repo, source_label="inbox", source_path_display=str(safe_path))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"模板解析失败（可能文件已损坏）：{type(exc).__name__}") from exc
+
+    @app.get("/api/templates/{template_id}/preview")
+    def api_preview_saved_template(
+        template_id: str,
+        version_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """获取已保存模板（或指定历史不可变版本）的完整真实版式预览与版本历史。"""
+        repo: FormRepository = state["repo"]
+        tpl_info = repo.get_template_version(template_id, version_id)
+        if not tpl_info:
+            raise HTTPException(status_code=404, detail="未找到指定模板或版本。")
+        spec_obj: TemplateSpec = tpl_info["spec"]
+        layout_preview, file_readable, warn = get_cached_template_preview(
+            tpl_info.get("orig_file_path"),
+            str(tpl_info.get("file_type") or "xlsx"),
+            tpl_info.get("orig_file_sha256"),
+            spec_obj,
+        )
+        versions = repo.list_template_versions(template_id)
+        return {
+            "template_id": tpl_info["template_id"],
+            "name": tpl_info["name"],
+            "aliases": tpl_info["aliases"],
+            "file_type": tpl_info["file_type"],
+            "ledger_mode": tpl_info["ledger_mode"],
+            "description": tpl_info["description"],
+            "version_id": tpl_info["version_id"],
+            "version_no": tpl_info["version_no"],
+            "orig_file_sha256": tpl_info["orig_file_sha256"],
+            "schema_compatibility_key": tpl_info["schema_compatibility_key"],
+            "created_at": tpl_info["created_at"],
+            "spec": spec_obj.model_dump(),
+            "layout_preview": layout_preview,
+            "versions": versions,
+            "file_readable": file_readable,
+            "warning": warn,
+        }
 
     @app.post("/api/templates/scan")
     def api_scan_template(file: UploadFile = File(...)) -> dict[str, Any]:
-        """上传 .xlsx/.docx 模板，只读封存并返回结构扫描结果与候选绑定。"""
+        """上传 .xlsx/.docx 模板（限制 20 MB），只读封存并返回结构扫描、版式预览与重复提示。"""
         s: Settings = state["settings"]
+        repo: FormRepository = state["repo"]
         orig_name = file.filename or "template.xlsx"
-        with tempfile.NamedTemporaryFile(delete=False, suffix=Path(orig_name).suffix) as tmp:
-            shutil.copyfileobj(file.file, tmp)
-            tmp_path = Path(tmp.name)
+        tmp_path: Path | None = None
         try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=Path(orig_name).suffix) as tmp:
+                tmp_path = Path(tmp.name)
+                total = 0
+                # 分块流式写入并实时校验体积上限，避免超大上传撑爆内存或磁盘
+                while True:
+                    chunk = file.file.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_TEMPLATE_FILE_BYTES:
+                        raise ValueError(
+                            f"上传文件超过 {MAX_TEMPLATE_FILE_MB} MB 体积上限，已拒绝接收。"
+                        )
+                    tmp.write(chunk)
+            if total <= 0:
+                raise ValueError("上传的模板文件为空（0 字节）。")
             scan_res = scan_template_file(tmp_path, orig_name, s.templates_dir)
-            return scan_res.model_dump()
+            return _enrich_scan_response(scan_res, repo, source_label="upload")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"模板解析失败（可能文件已损坏）：{type(exc).__name__}") from exc
         finally:
-            tmp_path.unlink(missing_ok=True)
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
     @app.post("/api/templates/preview-render")
     def api_preview_render(req: _PreviewRenderReq) -> dict[str, Any]:

@@ -24,7 +24,16 @@
     recordStatuses: {},
     supportsRecordDelete: false,
     supportsLlmPersist: false,
+    supportsTemplatePreview: false,
+    supportsTemplateInbox: false,
     ledgerSubTab: "active",
+    templateSubView: "library",
+    templateFormatFilter: "all",
+    templateSearchKeyword: "",
+    preselectedTemplate: null,
+    editingTemplateId: null,
+    inboxData: null,
+    modalPreviewData: null,
     activeDraftLabel: null,
     pendingDeleteSessionId: null,
     scannedTemplate: null,
@@ -213,12 +222,20 @@
         state.supportsLlmPersist = Boolean(
           paths["/api/llm-config/test"]?.post && paths["/api/llm-config/clear"]?.post
         );
+        // 同步探测模板版式预览与专用收件目录能力，避免旧后端下触发 404 控制台报错
+        state.supportsTemplatePreview = Boolean(paths["/api/templates/{template_id}/preview"]?.get);
+        state.supportsTemplateInbox = Boolean(
+          paths["/api/templates/inbox"]?.get && paths["/api/templates/scan-inbox"]?.post
+        );
       }
     } catch {
       state.supportsRecordDelete = false;
       state.supportsLlmPersist = false;
+      state.supportsTemplatePreview = false;
+      state.supportsTemplateInbox = false;
     }
     applyDeleteCapabilityUI();
+    applyTemplateInboxCapabilityUI();
     if (state.status) renderLlmDrawerStatus(state.status);
     return state.supportsRecordDelete;
   }
@@ -423,6 +440,8 @@
       if (prevDel && state.templates.some((x) => x.template_id === prevDel)) delSel.value = prevDel;
     }
     refreshQueryCustomFieldOptions();
+    syncTplSaveTargetOptions();
+    renderTemplateLibrary();
   }
 
   function closeMobileSidebar() {
@@ -444,6 +463,11 @@
         refreshDeletedRecords({ onlyBadge: state.ledgerSubTab !== "deleted" }).catch(() => {});
       }
     }
+    if (target === "templates") {
+      // 每次切入模板中心默认回到模板库首页并刷新最新列表
+      switchTemplateSubView("library");
+      refreshTemplates().catch(() => {});
+    }
     closeMobileSidebar();
   }
 
@@ -452,12 +476,22 @@
     document.getElementById("delete-modal-backdrop").classList.add("hidden");
   }
 
+  /**
+   * 关闭模板版式预览弹窗并清理临时视图引用。
+   */
+  function closeTemplatePreviewModal() {
+    document.getElementById("tpl-preview-modal")?.classList.add("hidden");
+    document.getElementById("tpl-preview-modal-backdrop")?.classList.add("hidden");
+    state.modalPreviewData = null;
+  }
+
   function closeOverlays() {
     document.getElementById("runtime-info-popover").classList.add("hidden");
     document.getElementById("toggle-runtime-info-btn").setAttribute("aria-expanded", "false");
     document.getElementById("llm-drawer").classList.add("hidden");
     document.getElementById("llm-drawer-backdrop").classList.add("hidden");
     closeDeleteConfirmModal();
+    closeTemplatePreviewModal();
     document.getElementById("record-detail-modal").classList.add("hidden");
     document.getElementById("detail-modal-backdrop").classList.add("hidden");
     closeMobileSidebar();
@@ -1313,11 +1347,47 @@
     renderChatArea();
   }
 
+  /**
+   * 同步更新对话输入栏上方的「已选定模板」提示徽标。
+   */
+  function renderPreselectedTemplateBar() {
+    const bar = document.getElementById("selected-tpl-bar");
+    const txt = document.getElementById("selected-tpl-bar-text");
+    if (!bar || !txt) return;
+    if (!state.preselectedTemplate) {
+      bar.classList.add("hidden");
+      return;
+    }
+    txt.textContent = `已选定模板：${state.preselectedTemplate.name}（v${state.preselectedTemplate.version_no || 1}），发送业务描述即直接按该模板建草稿`;
+    bar.classList.remove("hidden");
+  }
+
+  /**
+   * 设定预选模板并切回对话工作台，方便用户从模板库或预览弹窗一键填表。
+   */
+  function useTemplateInChat(tpl) {
+    if (!tpl || !tpl.template_id) return;
+    state.preselectedTemplate = {
+      template_id: tpl.template_id,
+      name: tpl.name,
+      version_no: tpl.version_no || 1,
+    };
+    closeTemplatePreviewModal();
+    switchView("chat");
+    renderPreselectedTemplateBar();
+    const ta = document.getElementById("chat-input");
+    if (ta) ta.focus();
+    showToast(`已选定「${tpl.name}」，请直接输入业务描述`, "success", 3200);
+  }
+
   async function sendChatMessage(opts) {
     if (state.isSending) return;
     state.isSending = true;
     const sendBtn = document.getElementById("chat-send-btn");
     sendBtn.disabled = true;
+    // 若用户从模板库预选了模板且本次未显式传入模板 ID，则随本次新填单消息携带
+    const effectiveTid = opts.selected_template_id || (state.preselectedTemplate ? state.preselectedTemplate.template_id : null);
+    const usedPreselect = !opts.selected_template_id && Boolean(state.preselectedTemplate);
     try {
       if (!state.currentSessionId) {
         await createNewSession();
@@ -1327,12 +1397,17 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           text: opts.text ?? "",
-          selected_template_id: opts.selected_template_id || null,
+          selected_template_id: effectiveTid,
           clarify_action: opts.clarify_action || null,
           clarify_payload: opts.clarify_payload || {},
         }),
       });
       applySessionDetail(res);
+      // 生成草稿或已进入处理后自动清理一次性预选条，避免后续无关消息误用旧模板
+      if (usedPreselect) {
+        state.preselectedTemplate = null;
+        renderPreselectedTemplateBar();
+      }
     } catch (err) {
       showToast(err.message, "error", 5000);
     } finally {
@@ -1615,6 +1690,692 @@
   }
 
   // ==================== 【块 6】管理视图：台账与续记 + 模板中心 ====================
+  /**
+   * 格式化字节大小为易读中文文件体积（B / KB / MB）。
+   */
+  function formatFileSize(bytes) {
+    const n = Number(bytes || 0);
+    if (!Number.isFinite(n) || n <= 0) return "0 B";
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  /**
+   * 安全转义文本并将 {{placeholder}} 高亮渲染为彩色胶囊标签（零 XSS）。
+   */
+  function renderTextWithPlaceholders(text) {
+    const raw = String(text ?? "");
+    const re = /\{\{\s*([^{}]+?)\s*\}\}/g;
+    let out = "";
+    let lastIdx = 0;
+    let match;
+    while ((match = re.exec(raw)) !== null) {
+      out += escapeHtml(raw.slice(lastIdx, match.index));
+      out += `<span class="tpl-docx-ph">{{${escapeHtml(match[1].trim())}}}</span>`;
+      lastIdx = re.lastIndex;
+    }
+    out += escapeHtml(raw.slice(lastIdx));
+    return out;
+  }
+
+  /**
+   * 按后端真实能力显隐专用收件目录面板，旧后端下优雅降级且不发 404 请求。
+   */
+  function applyTemplateInboxCapabilityUI() {
+    const compatNote = document.getElementById("tpl-inbox-compat-note");
+    const body = document.getElementById("tpl-inbox-body");
+    const ok = Boolean(state.supportsTemplateInbox);
+    if (compatNote) compatNote.classList.toggle("hidden", ok);
+    if (body) body.classList.toggle("hidden", !ok);
+  }
+
+  /**
+   * 同步「步骤 2：保存方式」下拉框，支持新建模板或升级指定已有模板为不可变新版本。
+   */
+  function syncTplSaveTargetOptions() {
+    const sel = document.getElementById("tpl-save-target-select");
+    if (!sel) return;
+    const prev = state.editingTemplateId || sel.value || "";
+    sel.innerHTML = '<option value="">新建为独立模板（v1）</option>';
+    state.templates.forEach((t) => {
+      const opt = document.createElement("option");
+      opt.value = t.template_id;
+      opt.textContent = `升级「${t.name}」为新版本（当前 v${t.version_no || 1} → v${(t.version_no || 1) + 1}）`;
+      sel.appendChild(opt);
+    });
+    if (prev && state.templates.some((t) => t.template_id === prev)) {
+      sel.value = prev;
+    } else {
+      sel.value = "";
+    }
+  }
+
+  /**
+   * 构建模板库卡片内的可辨识版式缩略图 HTML（Excel 真实合并迷你网格 / Word 迷你纸张骨架）。
+   */
+  function buildMiniThumbnailHtml(tpl) {
+    const thumb = tpl.thumbnail;
+    const ft = String(tpl.file_type || "xlsx").toLowerCase();
+    const fallbackBadge = tpl.file_readable === false
+      ? '<span class="tpl-card-thumb-fallback-tag">原件不可读</span>'
+      : "";
+
+    if (thumb && thumb.file_type === "docx") {
+      const linesHtml = (thumb.lines || [])
+        .map((ln) => `<div class="mini-docx-line">${renderTextWithPlaceholders(ln.text || "")}</div>`)
+        .join("");
+      let tblHtml = "";
+      if (thumb.table && Array.isArray(thumb.table.headers) && thumb.table.headers.length) {
+        const hdrCells = thumb.table.headers
+          .map((h) => `<div class="mini-docx-tbl-cell">${escapeHtml(h)}</div>`)
+          .join("");
+        const emptyCells = thumb.table.headers
+          .map(() => '<div class="mini-docx-tbl-cell">&nbsp;</div>')
+          .join("");
+        const footHtml = thumb.table.has_footer
+          ? `<div class="mini-docx-tbl-foot">含表尾/签字 · 共 ${escapeHtml(thumb.table.row_count)} 行</div>`
+          : "";
+        tblHtml = `<div class="mini-docx-table"><div class="mini-docx-tbl-row mini-docx-tbl-hdr">${hdrCells}</div><div class="mini-docx-tbl-row">${emptyCells}</div>${footHtml}</div>`;
+      }
+      return `${fallbackBadge}<div class="mini-docx-paper"><div class="mini-docx-title">${escapeHtml(thumb.title || tpl.name)}</div>${linesHtml}${tblHtml}</div>`;
+    }
+
+    if (thumb && thumb.file_type === "xlsx" && Array.isArray(thumb.rows) && thumb.rows.length) {
+      let bodyRows = "";
+      thumb.rows.forEach((row) => {
+        let cellsHtml = "";
+        row.forEach((cell) => {
+          if (cell.hidden_by_merge) return;
+          const classes = [];
+          if (cell.is_bold) classes.push("mc-bold");
+          if (cell.has_border) classes.push("mc-border");
+          if (cell.has_fill) classes.push("mc-fill");
+          if (cell.is_formula) classes.push("mc-formula");
+          if (cell.align_h === "center") classes.push("mc-center");
+          const rs = cell.rowspan && cell.rowspan > 1 ? ` rowspan="${cell.rowspan}"` : "";
+          const cs = cell.colspan && cell.colspan > 1 ? ` colspan="${cell.colspan}"` : "";
+          const val = cell.is_formula ? "ƒx" : (cell.value || "");
+          cellsHtml += `<td class="${classes.join(" ")}"${rs}${cs}>${escapeHtml(val)}</td>`;
+        });
+        bodyRows += `<tr>${cellsHtml}</tr>`;
+      });
+      return `${fallbackBadge}<div class="mini-xlsx-sheet"><table class="mini-xlsx-table"><tbody>${bodyRows}</tbody></table></div>`;
+    }
+
+    // 兼容旧后端未返回 thumbnail 时的轻量字段骨架兜底
+    const spec = tpl.spec || {};
+    const hdrLabels = (spec.header_fields || []).slice(0, 4).map((f) => f.label || f.field_key);
+    const detLabels = (spec.detail_table?.columns || []).slice(0, 5).map((c) => c.label || c.field_key);
+    if (ft === "docx") {
+      return `<div class="mini-docx-paper"><div class="mini-docx-title">${escapeHtml(tpl.name)}</div><div class="mini-docx-line">${escapeHtml(hdrLabels.join(" · ") || "Word 模板")}</div>${detLabels.length ? `<div class="mini-docx-table"><div class="mini-docx-tbl-row mini-docx-tbl-hdr">${detLabels.map((d) => `<div class="mini-docx-tbl-cell">${escapeHtml(d)}</div>`).join("")}</div><div class="mini-docx-tbl-row">${detLabels.map(() => '<div class="mini-docx-tbl-cell">&nbsp;</div>').join("")}</div></div>` : ""}</div>`;
+    }
+    return `<div class="mini-xlsx-sheet"><table class="mini-xlsx-table"><tbody><tr><td colspan="${Math.max(detLabels.length, 4)}" class="mc-bold mc-center mc-fill">${escapeHtml(tpl.name)}</td></tr><tr>${(hdrLabels.length ? hdrLabels : ["表头字段"]).map((h) => `<td class="mc-border">${escapeHtml(h)}</td>`).join("")}</tr><tr class="mc-fill">${(detLabels.length ? detLabels : ["明细列"]).map((d) => `<td class="mc-bold mc-border">${escapeHtml(d)}</td>`).join("")}</tr></tbody></table></div>`;
+  }
+
+  /**
+   * 渲染模板库卡片网格（支持名称/别称/说明实时搜索与 Excel/Word 格式筛选）。
+   */
+  function renderTemplateLibrary() {
+    const grid = document.getElementById("tpl-library-grid");
+    if (!grid) return;
+    const kw = (state.templateSearchKeyword || "").trim().toLowerCase();
+    const fmt = state.templateFormatFilter || "all";
+
+    const filtered = state.templates.filter((t) => {
+      if (fmt !== "all" && String(t.file_type || "").toLowerCase() !== fmt) return false;
+      if (!kw) return true;
+      const hay = [t.name, t.description, ...(t.aliases || [])].join(" ").toLowerCase();
+      return hay.includes(kw);
+    });
+
+    if (!state.templates.length) {
+      grid.innerHTML = `
+        <div class="empty-state card" style="grid-column:1 / -1;padding:34px 18px;">
+          <p style="margin-bottom:10px;">模板库暂时为空，添加一份 Excel 或 Word 模板后即可自动识别填表。</p>
+          <button type="button" id="empty-add-tpl-btn" class="btn btn-primary">+ 添加模板</button>
+        </div>`;
+      document.getElementById("empty-add-tpl-btn")?.addEventListener("click", () => switchTemplateSubView("add", { resetEditor: true }));
+      return;
+    }
+
+    if (!filtered.length) {
+      grid.innerHTML = `
+        <div class="empty-state card" style="grid-column:1 / -1;padding:28px 18px;">
+          <p>未找到匹配「${escapeHtml(kw || fmt)}」的模板，试试清空搜索词或切换格式筛选。</p>
+        </div>`;
+      return;
+    }
+
+    grid.innerHTML = filtered
+      .map((t) => {
+        const isDocx = String(t.file_type || "").toLowerCase() === "docx";
+        const fmtCls = isDocx ? "tpl-fmt-docx" : "tpl-fmt-xlsx";
+        const fmtText = isDocx ? "Word" : "Excel";
+        const modeText = t.ledger_mode === "continuous" ? "连续台账" : "单页凭证";
+        const hdrCnt = t.header_count ?? (t.spec?.header_fields?.length || 0);
+        const detCnt = t.detail_count ?? (t.spec?.detail_table?.enabled ? (t.spec?.detail_table?.columns?.length || 0) : 0);
+        const verCnt = t.version_count || 1;
+        return `
+          <article class="tpl-card" data-tid="${escapeHtml(t.template_id)}">
+            <div class="tpl-card-thumb" role="button" tabindex="0" aria-label="预览模板 ${escapeHtml(t.name)}">
+              ${buildMiniThumbnailHtml(t)}
+            </div>
+            <div class="tpl-card-body">
+              <div class="tpl-card-title-row">
+                <h3 class="tpl-card-name">${escapeHtml(t.name)}</h3>
+                <span class="tpl-fmt-badge ${fmtCls}">${fmtText}</span>
+              </div>
+              <div class="tpl-card-badges">
+                <span class="tpl-ver-badge">v${escapeHtml(t.version_no || 1)}${verCnt > 1 ? ` · 共 ${escapeHtml(verCnt)} 版` : ""}</span>
+                <span class="tpl-ver-badge">${escapeHtml(modeText)}</span>
+              </div>
+              <div class="tpl-card-meta">表头 ${escapeHtml(hdrCnt)} 项 · 明细 ${escapeHtml(detCnt)} 列${t.description ? ` · ${escapeHtml(t.description)}` : ""}</div>
+              <div class="tpl-card-actions">
+                <button type="button" class="btn btn-secondary btn-sm tpl-card-preview-btn" data-tid="${escapeHtml(t.template_id)}">预览版式</button>
+                <button type="button" class="btn btn-primary btn-sm tpl-card-use-btn" data-tid="${escapeHtml(t.template_id)}">直接使用</button>
+              </div>
+            </div>
+          </article>`;
+      })
+      .join("");
+
+    grid.querySelectorAll(".tpl-card").forEach((card) => {
+      const tid = card.dataset.tid;
+      const tplObj = state.templates.find((x) => x.template_id === tid);
+      const openFn = () => openTemplatePreviewModal(tid);
+      const thumb = card.querySelector(".tpl-card-thumb");
+      const nameEl = card.querySelector(".tpl-card-name");
+      if (thumb) {
+        thumb.onclick = openFn;
+        thumb.onkeydown = (ev) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            openFn();
+          }
+        };
+      }
+      if (nameEl) nameEl.onclick = openFn;
+      card.querySelector(".tpl-card-preview-btn").onclick = openFn;
+      card.querySelector(".tpl-card-use-btn").onclick = () => useTemplateInChat(tplObj);
+    });
+  }
+
+  /**
+   * 渲染单个 Excel 工作表的真实合并布局网格 HTML（支持绑定标签高亮）。
+   */
+  function buildExcelSheetTableHtml(sheet) {
+    if (!sheet || !Array.isArray(sheet.rows)) {
+      return '<div class="empty-state"><p>暂无可预览单元格。</p></div>';
+    }
+    const letters = sheet.col_letters || [];
+    let headHtml = '<tr><th class="tpl-col-hdr" style="width:36px;">#</th>';
+    letters.forEach((lt) => { headHtml += `<th class="tpl-col-hdr">${escapeHtml(lt)}</th>`; });
+    headHtml += "</tr>";
+
+    let bodyHtml = "";
+    sheet.rows.forEach((row, rIdx) => {
+      bodyHtml += `<tr><td class="tpl-row-hdr num-text">${rIdx + 1}</td>`;
+      row.forEach((cell) => {
+        if (cell.hidden_by_merge) return;
+        const cls = ["tpl-x-cell"];
+        if (cell.has_border) cls.push("xc-border");
+        if (cell.is_bold) cls.push("xc-bold");
+        if (cell.has_fill) cls.push("xc-fill");
+        if (cell.is_formula) cls.push("xc-formula");
+        if (cell.align_h === "center") cls.push("xc-center");
+        if (cell.align_h === "right") cls.push("xc-right");
+        let badgeHtml = "";
+        if (cell.binding_tag) {
+          const isHdr = String(cell.binding_tag).startsWith("header:");
+          const lbl = String(cell.binding_tag).replace(/^(header|detail):/, "");
+          cls.push(isHdr ? "xc-bound-header" : "xc-bound-detail");
+          badgeHtml = `<span class="tpl-bind-chip ${isHdr ? "tpl-bind-hdr" : "tpl-bind-det"}">${isHdr ? "表头" : "明细"}:${escapeHtml(lbl)}</span>`;
+        }
+        const rs = cell.rowspan && cell.rowspan > 1 ? ` rowspan="${cell.rowspan}"` : "";
+        const cs = cell.colspan && cell.colspan > 1 ? ` colspan="${cell.colspan}"` : "";
+        bodyHtml += `<td class="${cls.join(" ")}"${rs}${cs} title="${escapeHtml(cell.coord || "")}">${escapeHtml(cell.value || "")}${badgeHtml}</td>`;
+      });
+      bodyHtml += "</tr>";
+    });
+    const note = (sheet.total_rows > sheet.preview_rows || sheet.total_cols > sheet.preview_cols)
+      ? `<p class="muted" style="margin:6px 2px 0;">原表共 ${escapeHtml(sheet.total_rows)} 行 × ${escapeHtml(sheet.total_cols)} 列，当前预览前 ${escapeHtml(sheet.preview_rows)} 行 × ${escapeHtml(sheet.preview_cols)} 列（含 ${escapeHtml(sheet.merged_count || 0)} 处合并区）。</p>`
+      : `<p class="muted" style="margin:6px 2px 0;">共 ${escapeHtml(sheet.total_rows)} 行 × ${escapeHtml(sheet.total_cols)} 列 · 合并区 ${escapeHtml(sheet.merged_count || 0)} 处（琥珀底为公式保护格，青框为表头绑定格，蓝底为明细列标题）。</p>`;
+    return `<div class="tpl-excel-wrap"><table class="tpl-excel-table"><thead>${headHtml}</thead><tbody>${bodyHtml}</tbody></table></div>${note}`;
+  }
+
+  /**
+   * 在任意容器内渲染完整模板版式预览（Excel 多工作表合并网格 / Word 段落表格真序纸张）。
+   */
+  function renderLayoutPreviewInto(container, layoutPreview, warningText = null) {
+    if (!container) return;
+    if (!layoutPreview) {
+      container.innerHTML = '<div class="empty-state"><p>暂无版式预览数据。</p></div>';
+      return;
+    }
+    const warnHtml = warningText
+      ? `<div class="alert-box" style="margin:0 0 10px;">${escapeHtml(warningText)}</div>`
+      : (layoutPreview.warning ? `<div class="alert-box" style="margin:0 0 10px;">${escapeHtml(layoutPreview.warning)}</div>` : "");
+
+    if (layoutPreview.file_type === "docx") {
+      const blocks = layoutPreview.blocks || [];
+      if (!blocks.length) {
+        container.innerHTML = `${warnHtml}<div class="empty-state"><p>Word 模板暂未检测到文本段落或表格。</p></div>`;
+        return;
+      }
+      const inner = blocks
+        .map((blk) => {
+          if (blk.kind === "paragraph") {
+            const alignStyle = blk.align === "center" ? "text-align:center;" : (blk.align === "right" ? "text-align:right;" : "");
+            if (blk.is_heading) {
+              return `<div class="tpl-docx-heading" style="${alignStyle}">${renderTextWithPlaceholders(blk.text || "")}</div>`;
+            }
+            return `<p class="tpl-docx-para" style="${alignStyle}">${renderTextWithPlaceholders(blk.text || "")}</p>`;
+          }
+          if (blk.kind === "table") {
+            const tag = `表格 #${(blk.table_index ?? 0) + 1}（共 ${escapeHtml(blk.row_count)} 行 × ${escapeHtml(blk.col_count)} 列${blk.is_bound_detail_table ? " · 已绑定明细表" : ""}）`;
+            const rowsHtml = (blk.rows || [])
+              .map((row) => {
+                const isHdr = row.some((c) => c.is_header_row);
+                const isSample = row.some((c) => c.is_sample_row);
+                const rowCls = isHdr ? "wd-hdr-row" : (isSample ? "wd-sample-row" : "");
+                const tds = row
+                  .map((c) => {
+                    const cs = c.colspan && c.colspan > 1 ? ` colspan="${c.colspan}"` : "";
+                    const cellContent = c.text ? renderTextWithPlaceholders(c.text) : (isSample ? '<span class="muted">（数据样例行）</span>' : "&nbsp;");
+                    return `<td${cs}>${cellContent}</td>`;
+                  })
+                  .join("");
+                return `<tr class="${rowCls}">${tds}</tr>`;
+              })
+              .join("");
+            return `<div><div class="tpl-docx-table-tag">${escapeHtml(tag)}</div><div class="tpl-docx-tbl-wrap"><table class="tpl-docx-table"><tbody>${rowsHtml}</tbody></table></div></div>`;
+          }
+          return "";
+        })
+        .join("");
+      container.innerHTML = `${warnHtml}<div class="tpl-docx-paper">${inner}</div>`;
+      return;
+    }
+
+    // Excel：支持多工作表标签切换
+    const sheets = layoutPreview.sheets || [];
+    if (!sheets.length) {
+      container.innerHTML = `${warnHtml}<div class="empty-state"><p>Excel 模板不包含可预览工作表。</p></div>`;
+      return;
+    }
+    const tabsHtml = sheets.length > 1
+      ? `<div class="tpl-sheet-tabs" role="tablist">${sheets.map((s, idx) => `<button type="button" class="tpl-sheet-tab ${idx === 0 ? "active" : ""}" data-sidx="${idx}">${escapeHtml(s.name)}</button>`).join("")}</div>`
+      : `<div class="muted" style="margin-bottom:6px;">工作表：<strong>${escapeHtml(sheets[0].name)}</strong></div>`;
+    container.innerHTML = `${warnHtml}${tabsHtml}<div class="tpl-excel-host">${buildExcelSheetTableHtml(sheets[0])}</div>`;
+
+    if (sheets.length > 1) {
+      const host = container.querySelector(".tpl-excel-host");
+      container.querySelectorAll(".tpl-sheet-tab").forEach((btn) => {
+        btn.onclick = () => {
+          const i = Number(btn.dataset.sidx || 0);
+          container.querySelectorAll(".tpl-sheet-tab").forEach((b) => b.classList.toggle("active", b === btn));
+          if (host) host.innerHTML = buildExcelSheetTableHtml(sheets[i]);
+        };
+      });
+    }
+  }
+
+  /**
+   * 切换模板中心子视图：template library（默认）与 add/edit（双入口添加/绑定升级）。
+   */
+  function switchTemplateSubView(subView, { resetEditor = false, titleText = null } = {}) {
+    state.templateSubView = subView === "add" ? "add" : "library";
+    const isAdd = state.templateSubView === "add";
+    document.getElementById("tpl-library-view")?.classList.toggle("hidden", isAdd);
+    document.getElementById("tpl-add-view")?.classList.toggle("hidden", !isAdd);
+    if (!isAdd) return;
+
+    const titleEl = document.getElementById("tpl-add-view-title");
+    if (titleEl) titleEl.textContent = titleText || (state.editingTemplateId ? "调整模板绑定与升级新版本" : "添加模板与字段绑定");
+
+    if (resetEditor) {
+      state.editingTemplateId = null;
+      state.scannedTemplate = null;
+      document.getElementById("tpl-name-input").value = "";
+      document.getElementById("tpl-aliases-input").value = "";
+      document.getElementById("tpl-desc-input").value = "";
+      document.getElementById("tpl-warnings")?.classList.add("hidden");
+      document.getElementById("tpl-duplicate-box")?.classList.add("hidden");
+      document.getElementById("tpl-scan-source-meta")?.classList.add("hidden");
+      document.getElementById("tpl-preview-download-link")?.classList.add("hidden");
+      document.getElementById("tpl-save-status")?.classList.add("hidden");
+      document.getElementById("tpl-preview-box").innerHTML = '<div class="empty-state"><p>请在上方上传文件，或从专用收件目录选取/粘贴路径后预览完整版式。</p></div>';
+      document.getElementById("tpl-header-bindings").innerHTML = "";
+      document.getElementById("tpl-detail-bindings").innerHTML = "";
+      syncTplSaveTargetOptions();
+    }
+    applyTemplateInboxCapabilityUI();
+    if (state.supportsTemplateInbox) {
+      refreshTemplateInbox().catch((err) => showToast("读取专用收件目录失败：" + err.message, "error"));
+    }
+  }
+
+  /**
+   * 刷新专用收件目录文件清单，展示重复 SHA 标签与不安全链接跳过计数。
+   */
+  async function refreshTemplateInbox() {
+    if (!state.supportsTemplateInbox) {
+      applyTemplateInboxCapabilityUI();
+      return;
+    }
+    const listBox = document.getElementById("tpl-inbox-file-list");
+    const pathEl = document.getElementById("tpl-inbox-dir-path");
+    const unsafeNote = document.getElementById("tpl-inbox-unsafe-note");
+    try {
+      const data = await apiFetch("/api/templates/inbox");
+      state.inboxData = data;
+      if (pathEl) pathEl.textContent = data.inbox_dir || "";
+      if (unsafeNote) {
+        if ((data.skipped_unsafe_count || 0) > 0) {
+          unsafeNote.textContent = `安全提示：已自动跳过 ${data.skipped_unsafe_count} 个符号链接 / 目录联接 / 重解析点，未读取其内容。`;
+          unsafeNote.classList.remove("hidden");
+        } else {
+          unsafeNote.classList.add("hidden");
+        }
+      }
+      if (!listBox) return;
+      const files = data.files || [];
+      if (!files.length) {
+        listBox.innerHTML = `<div class="empty-state" style="padding:14px;"><p>收件目录当前为空。将 <strong>.xlsx</strong> 或 <strong>.docx</strong> 文件复制到上方目录后，点击「刷新目录」即可选取（原件不会被修改或删除）。</p></div>`;
+        return;
+      }
+      listBox.innerHTML = files
+        .map((f) => {
+          const isDocx = f.file_type === "docx";
+          const dupHtml = (f.duplicate_templates && f.duplicate_templates.length)
+            ? `<span class="data-badge badge-revision">库中已存在：${escapeHtml(f.duplicate_templates.map((d) => `${d.name} v${d.version_no}`).join("、"))}</span>`
+            : "";
+          return `
+            <div class="tpl-inbox-item">
+              <div class="tpl-inbox-item-info">
+                <div class="tpl-inbox-item-name">${escapeHtml(f.rel_path || f.filename)}</div>
+                <div class="tpl-inbox-item-meta">
+                  <span class="tpl-fmt-badge ${isDocx ? "tpl-fmt-docx" : "tpl-fmt-xlsx"}">${isDocx ? "Word" : "Excel"}</span>
+                  <span class="num-text">${escapeHtml(formatFileSize(f.size_bytes))}</span>
+                  <span class="num-text">${escapeHtml(formatShortTime(f.modified_at))}</span>
+                  ${dupHtml}
+                </div>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm tpl-inbox-pick-btn" data-rel="${escapeHtml(f.rel_path || f.filename)}">预览选用</button>
+            </div>`;
+        })
+        .join("");
+      listBox.querySelectorAll(".tpl-inbox-pick-btn").forEach((btn) => {
+        btn.onclick = () => scanTemplateFromInbox(btn.dataset.rel);
+      });
+    } catch (err) {
+      if (listBox) listBox.innerHTML = `<div class="empty-state"><p>读取收件目录失败：${escapeHtml(err.message)}</p></div>`;
+      throw err;
+    }
+  }
+
+  /**
+   * 复制专用收件目录绝对路径（兼容无 navigator.clipboard 的非 HTTPS/受限环境，零 window.alert）。
+   */
+  async function copyInboxDirPath() {
+    const dirText = (state.inboxData?.inbox_dir || document.getElementById("tpl-inbox-dir-path")?.textContent || "").trim();
+    if (!dirText || dirText === "加载中...") {
+      showToast("尚未获取到收件目录路径，请先点击刷新目录", "warning");
+      return;
+    }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(dirText);
+        showToast("已复制收件目录路径", "success");
+        return;
+      }
+    } catch {
+      // 降级到临时 textarea 复制，兼容旧式或无权限上下文
+    }
+    const ta = document.createElement("textarea");
+    ta.value = dirText;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    }
+    ta.remove();
+    if (ok) {
+      showToast("已复制收件目录路径", "success");
+    } else {
+      showToast("未能自动复制，请手动选中路径文本复制", "info", 4000);
+    }
+  }
+
+  /**
+   * 调用服务端安全校验接口扫描专用收件目录内的模板文件（附带 CSRF 自定义头）。
+   */
+  async function scanTemplateFromInbox(pathStr) {
+    const cleaned = String(pathStr || "").trim();
+    if (!cleaned) {
+      setFeedbackBanner("tpl-feedback", "请从列表点击文件，或粘贴收件目录内的文件路径。", "warning");
+      return;
+    }
+    try {
+      const scan = await apiFetch("/api/templates/scan-inbox", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-FormAgent-Request": "1",
+        },
+        body: JSON.stringify({ path: cleaned }),
+      });
+      applyScanResultToEditor(scan, `来源：专用收件目录只读副本（${scan.inbox_source_path || cleaned}）· 原件未被修改或删除`);
+      setFeedbackBanner("tpl-feedback", "已从收件目录生成只读封存副本并完成扫描预览，请核对后显式点击「确认保存为新版本」。", "success");
+    } catch (err) {
+      setFeedbackBanner("tpl-feedback", "收件目录扫描被拒绝：" + err.message, "error");
+      showToast(err.message, "error", 5200);
+    }
+  }
+
+  /**
+   * 将扫描接口（上传或收件目录）返回的完整结果填充至预览区、查重提示与步骤 2 绑定表单。
+   */
+  function applyScanResultToEditor(scan, sourceNote) {
+    state.scannedTemplate = scan;
+    state.editingTemplateId = null;
+    syncTplSaveTargetOptions();
+
+    const metaEl = document.getElementById("tpl-scan-source-meta");
+    if (metaEl) {
+      metaEl.textContent = sourceNote || "";
+      metaEl.classList.toggle("hidden", !sourceNote);
+    }
+
+    const wb = document.getElementById("tpl-warnings");
+    if (scan.warnings?.length) {
+      wb.classList.remove("hidden");
+      wb.innerHTML = "<strong>结构预警：</strong><ul>" + scan.warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join("") + "</ul>";
+    } else {
+      wb.classList.add("hidden");
+    }
+
+    // 同内容 SHA-256 重复检测提示，支持一键选择升级为现有模板新版本或改名新建
+    const dupBox = document.getElementById("tpl-duplicate-box");
+    const shaDups = scan.duplicate_matches?.by_sha256 || [];
+    if (dupBox) {
+      if (shaDups.length) {
+        const first = shaDups[0];
+        dupBox.innerHTML = `<div><strong>检测到相同内容模板：</strong>库中已存在内容完全一致的模板「${escapeHtml(first.name)}（v${escapeHtml(first.version_no)}）」。为防静默覆盖，请选择以下操作：</div>
+          <div class="tpl-dup-actions">
+            <button type="button" id="tpl-dup-upgrade-btn" class="btn btn-secondary btn-sm">作为「${escapeHtml(first.name)}」的新版本 v${escapeHtml((first.version_no || 1) + 1)} 升级</button>
+            <button type="button" id="tpl-dup-new-btn" class="btn btn-ghost btn-sm">改名另存为新模板</button>
+          </div>`;
+        dupBox.classList.remove("hidden");
+        document.getElementById("tpl-dup-upgrade-btn").onclick = () => {
+          state.editingTemplateId = first.template_id;
+          syncTplSaveTargetOptions();
+          document.getElementById("tpl-name-input").value = first.name;
+          showToast(`已切换为升级「${first.name}」新版本`, "info");
+        };
+        document.getElementById("tpl-dup-new-btn").onclick = () => {
+          state.editingTemplateId = null;
+          syncTplSaveTargetOptions();
+          document.getElementById("tpl-name-input").focus();
+        };
+      } else {
+        dupBox.classList.add("hidden");
+      }
+    }
+
+    // 渲染完整版式预览（兼容旧版 scan 结果仅含 excel_grids 的情形）
+    const pb = document.getElementById("tpl-preview-box");
+    if (scan.layout_preview) {
+      renderLayoutPreviewInto(pb, scan.layout_preview);
+    } else if (scan.file_type === "xlsx") {
+      const sh = scan.sheet_names[0];
+      const grid = (scan.excel_grids && scan.excel_grids[sh]) || [];
+      let html = `<p class="preview-meta">工作表：<strong>${escapeHtml(sh)}</strong></p><div class="tpl-excel-wrap"><table class="tpl-excel-table"><tbody>`;
+      grid.forEach((r) => { html += "<tr>" + r.map((c) => `<td class="tpl-x-cell ${c.is_formula ? "xc-formula" : ""}">${escapeHtml(c.value || "")}</td>`).join("") + "</tr>"; });
+      pb.innerHTML = html + "</tbody></table></div>";
+    } else {
+      pb.innerHTML = `<div class="empty-state"><p>Word 占位符：${escapeHtml((scan.word_placeholders || []).join("、") || "无")}</p></div>`;
+    }
+
+    const sp = scan.suggested_spec;
+    document.getElementById("tpl-ledger-mode").value = sp.ledger_mode;
+    document.getElementById("tpl-start-row").value = sp.detail_table.start_row || 7;
+    document.getElementById("tpl-max-rows").value = sp.detail_table.max_rows ?? "";
+    renderBindingRows("tpl-header-bindings", sp.header_fields, true);
+    renderBindingRows("tpl-detail-bindings", sp.detail_table.columns, false);
+    document.getElementById("tpl-preview-download-link")?.classList.add("hidden");
+    document.getElementById("tpl-save-status")?.classList.add("hidden");
+  }
+
+  /**
+   * 从预览弹窗载入指定模板规格进入步骤 2「调整绑定与试填」升级模式。
+   */
+  function loadTemplateIntoEditorForUpgrade(pvData) {
+    if (!pvData || !pvData.spec) return;
+    const verEntry = (pvData.versions || []).find((v) => v.version_id === pvData.version_id) || (pvData.versions || [])[0];
+    const archivedPath = verEntry?.orig_file_path || state.templates.find((t) => t.template_id === pvData.template_id)?.orig_file_path || "";
+    const clonedSpec = JSON.parse(JSON.stringify(pvData.spec));
+    closeTemplatePreviewModal();
+    switchTemplateSubView("add", { titleText: `调整「${pvData.name}」绑定并升级新版本` });
+    state.editingTemplateId = pvData.template_id;
+    state.scannedTemplate = {
+      file_type: pvData.file_type,
+      orig_file_sha256: pvData.orig_file_sha256,
+      archived_path: archivedPath,
+      sheet_names: clonedSpec.detail_table?.sheet_name ? [clonedSpec.detail_table.sheet_name] : [],
+      suggested_spec: clonedSpec,
+      layout_preview: pvData.layout_preview || null,
+      warnings: pvData.warning ? [pvData.warning] : [],
+    };
+    syncTplSaveTargetOptions();
+    document.getElementById("tpl-name-input").value = pvData.name || "";
+    document.getElementById("tpl-aliases-input").value = (pvData.aliases || []).join(", ");
+    document.getElementById("tpl-desc-input").value = pvData.description || "";
+    document.getElementById("tpl-ledger-mode").value = clonedSpec.ledger_mode || "voucher";
+    document.getElementById("tpl-start-row").value = clonedSpec.detail_table?.start_row || 7;
+    document.getElementById("tpl-max-rows").value = clonedSpec.detail_table?.max_rows ?? "";
+    renderBindingRows("tpl-header-bindings", clonedSpec.header_fields || [], true);
+    renderBindingRows("tpl-detail-bindings", clonedSpec.detail_table?.columns || [], false);
+    const metaEl = document.getElementById("tpl-scan-source-meta");
+    if (metaEl) {
+      metaEl.textContent = `当前基于「${pvData.name}」v${pvData.version_no} 调整；保存后将新增不可变版本，历史版本保持不变。`;
+      metaEl.classList.remove("hidden");
+    }
+    document.getElementById("tpl-duplicate-box")?.classList.add("hidden");
+    renderLayoutPreviewInto(document.getElementById("tpl-preview-box"), pvData.layout_preview, pvData.warning);
+  }
+
+  /**
+   * 打开已保存模板的版式预览与版本管理弹窗（旧后端不支持 preview 接口时优雅回退字段视图）。
+   */
+  async function openTemplatePreviewModal(templateId, versionId = null) {
+    const modal = document.getElementById("tpl-preview-modal");
+    const backdrop = document.getElementById("tpl-preview-modal-backdrop");
+    if (!modal || !backdrop) return;
+
+    const listHit = state.templates.find((t) => t.template_id === templateId);
+    if (!state.supportsTemplatePreview) {
+      // 旧后端兼容：不发 /preview 请求，直接基于列表内 spec 展示清晰字段结构视图与「使用此模板填表」
+      if (!listHit) return showToast("未找到模板信息", "error");
+      const hdrs = (listHit.spec?.header_fields || []).map((f) => `<span class="tpl-docx-ph">${escapeHtml(f.label)}</span>`).join(" ");
+      const cols = (listHit.spec?.detail_table?.columns || []).map((c) => `<th>${escapeHtml(c.label)}</th>`).join("");
+      modal.innerHTML = `
+        <div class="tpl-modal-head">
+          <h3>${escapeHtml(listHit.name)} <span class="tpl-ver-badge">v${escapeHtml(listHit.version_no || 1)}</span></h3>
+          <div class="tpl-modal-head-actions">
+            <button type="button" id="tpl-modal-use-btn" class="btn btn-primary btn-sm">使用此模板填表</button>
+            <button type="button" id="tpl-modal-close-btn" class="btn btn-ghost btn-sm">关闭 (Esc)</button>
+          </div>
+        </div>
+        <div class="alert-box" style="margin:0;">当前运行中的后台服务暂未加载完整版式预览接口，已展示字段结构视图；重启加载新版服务后即可查看真实 Excel/Word 布局。</div>
+        <div class="tpl-modal-body" style="padding-top:8px;">
+          <p class="muted"><strong>表头字段：</strong>${hdrs || "无"}</p>
+          ${cols ? `<div class="table-wrap"><table><thead><tr>${cols}</tr></thead></table></div>` : ""}
+        </div>`;
+      modal.classList.remove("hidden");
+      backdrop.classList.remove("hidden");
+      document.getElementById("tpl-modal-close-btn").onclick = closeTemplatePreviewModal;
+      document.getElementById("tpl-modal-use-btn").onclick = () => useTemplateInChat(listHit);
+      return;
+    }
+
+    try {
+      const qs = versionId ? `?version_id=${encodeURIComponent(versionId)}` : "";
+      const pv = await apiFetch(`/api/templates/${encodeURIComponent(templateId)}/preview${qs}`);
+      state.modalPreviewData = pv;
+      const isDocx = String(pv.file_type || "").toLowerCase() === "docx";
+      const versions = pv.versions || [];
+      const verOptions = versions
+        .map((v) => `<option value="${escapeHtml(v.version_id)}" ${v.version_id === pv.version_id ? "selected" : ""}>v${escapeHtml(v.version_no)}${v.is_current ? "（当前）" : ""}</option>`)
+        .join("");
+      const verRows = versions
+        .map((v) => `<tr><td class="num-text">v${escapeHtml(v.version_no)}${v.is_current ? ' <span class="tpl-fmt-badge tpl-fmt-xlsx">当前</span>' : ""}</td><td class="num-text">${escapeHtml(formatShortTime(v.created_at))}</td><td class="num-text">${escapeHtml(v.header_count)} / ${escapeHtml(v.detail_count)}</td><td class="num-text" title="${escapeHtml(v.orig_file_sha256 || "")}">${escapeHtml(String(v.orig_file_sha256 || "").slice(0, 12))}…</td><td class="num-text">${escapeHtml(v.schema_compatibility_key || "-")}</td></tr>`)
+        .join("");
+
+      modal.innerHTML = `
+        <div class="tpl-modal-head">
+          <h3>
+            <span>${escapeHtml(pv.name)}</span>
+            <span class="tpl-fmt-badge ${isDocx ? "tpl-fmt-docx" : "tpl-fmt-xlsx"}">${isDocx ? "Word" : "Excel"}</span>
+            <select id="tpl-modal-version-select" style="width:auto;margin:0;padding:4px 8px;font-size:12px;">${verOptions}</select>
+          </h3>
+          <div class="tpl-modal-head-actions">
+            <button type="button" id="tpl-modal-use-btn" class="btn btn-primary btn-sm">使用此模板填表</button>
+            <button type="button" id="tpl-modal-edit-btn" class="btn btn-secondary btn-sm">调整绑定与试填</button>
+            <button type="button" id="tpl-modal-ver-btn" class="btn btn-ghost btn-sm">版本管理</button>
+            <button type="button" id="tpl-modal-close-btn" class="btn btn-ghost btn-sm">关闭 (Esc)</button>
+          </div>
+        </div>
+        <div id="tpl-modal-ver-panel" class="tpl-ver-panel hidden">
+          <div class="muted" style="margin-bottom:6px;">不可变历史版本清单（共 ${escapeHtml(versions.length)} 版）：</div>
+          <table><thead><tr><th>版本</th><th>创建时间</th><th>表头/明细数</th><th>SHA-256 摘要</th><th>口径兼容性指纹</th></tr></thead><tbody>${verRows}</tbody></table>
+        </div>
+        <div id="tpl-modal-preview-body" class="tpl-modal-body"></div>`;
+      modal.classList.remove("hidden");
+      backdrop.classList.remove("hidden");
+
+      renderLayoutPreviewInto(document.getElementById("tpl-modal-preview-body"), pv.layout_preview, pv.warning);
+      document.getElementById("tpl-modal-close-btn").onclick = closeTemplatePreviewModal;
+      document.getElementById("tpl-modal-use-btn").onclick = () => useTemplateInChat(pv);
+      document.getElementById("tpl-modal-edit-btn").onclick = () => loadTemplateIntoEditorForUpgrade(pv);
+      document.getElementById("tpl-modal-ver-btn").onclick = () => {
+        document.getElementById("tpl-modal-ver-panel")?.classList.toggle("hidden");
+      };
+      document.getElementById("tpl-modal-version-select").onchange = (ev) => {
+        openTemplatePreviewModal(templateId, ev.target.value);
+      };
+    } catch (err) {
+      showToast("加载模板预览失败：" + err.message, "error");
+    }
+  }
+
   function renderBindingRows(containerId, items, isHeader) {
     const box = document.getElementById(containerId);
     box.innerHTML = "";
@@ -1784,6 +2545,11 @@
     document.getElementById("llm-drawer-backdrop").onclick = closeOverlays;
     document.getElementById("detail-modal-backdrop").onclick = closeOverlays;
     document.getElementById("delete-modal-backdrop").onclick = closeDeleteConfirmModal;
+    document.getElementById("tpl-preview-modal-backdrop").onclick = closeTemplatePreviewModal;
+    document.getElementById("clear-selected-tpl-btn").onclick = () => {
+      state.preselectedTemplate = null;
+      renderPreselectedTemplateBar();
+    };
     document.getElementById("ledger-tab-active").onclick = () => switchLedgerSubTab("active");
     document.getElementById("ledger-tab-deleted").onclick = () => switchLedgerSubTab("deleted");
     document.getElementById("deleted-template-filter").onchange = () => refreshDeletedRecords().catch((e) => showToast(e.message, "error"));
@@ -1998,33 +2764,55 @@
       } catch (err) { setFeedbackBanner("ledger-feedback", "旧表导入失败：" + err.message, "error"); showToast(err.message, "error"); }
     };
 
-    // 模板中心
+    // 模板中心：模板库搜索筛选、预览弹窗、双入口（上传 + 专用收件目录）与升级保存
+    document.getElementById("open-tpl-add-btn").onclick = () => switchTemplateSubView("add", { resetEditor: true });
+    document.getElementById("back-to-tpl-library-btn").onclick = () => {
+      switchTemplateSubView("library");
+      refreshTemplates().catch(() => {});
+    };
+    document.getElementById("tpl-search-input").addEventListener("input", (ev) => {
+      state.templateSearchKeyword = ev.target.value || "";
+      renderTemplateLibrary();
+    });
+    document.querySelectorAll(".tpl-filter-pill").forEach((pill) => {
+      pill.onclick = () => {
+        state.templateFormatFilter = pill.dataset.format || "all";
+        document.querySelectorAll(".tpl-filter-pill").forEach((p) => p.classList.toggle("active", p === pill));
+        renderTemplateLibrary();
+      };
+    });
+    document.getElementById("tpl-save-target-select").onchange = (ev) => {
+      const targetId = ev.target.value || "";
+      state.editingTemplateId = targetId || null;
+      if (targetId) {
+        const hit = state.templates.find((t) => t.template_id === targetId);
+        if (hit && !document.getElementById("tpl-name-input").value.trim()) {
+          document.getElementById("tpl-name-input").value = hit.name;
+        }
+      }
+    };
+    document.getElementById("tpl-inbox-copy-btn").onclick = copyInboxDirPath;
+    document.getElementById("tpl-inbox-refresh-btn").onclick = () => {
+      refreshTemplateInbox().then(() => showToast("已刷新专用收件目录", "info", 1800)).catch((e) => showToast(e.message, "error"));
+    };
+    document.getElementById("tpl-inbox-scan-path-btn").onclick = () => {
+      scanTemplateFromInbox(document.getElementById("tpl-inbox-path-input").value);
+    };
+    document.getElementById("tpl-inbox-path-input").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        scanTemplateFromInbox(ev.target.value);
+      }
+    });
+
     document.getElementById("tpl-scan-btn").onclick = async () => {
       const fi = document.getElementById("tpl-file-input");
       if (!fi.files.length) return setFeedbackBanner("tpl-feedback", "请先选择 .xlsx 或 .docx 文件。", "warning");
       const fd = new FormData(); fd.append("file", fi.files[0]);
       try {
         const scan = await apiFetch("/api/templates/scan", { method: "POST", body: fd });
-        state.scannedTemplate = scan;
-        const wb = document.getElementById("tpl-warnings");
-        if (scan.warnings?.length) { wb.classList.remove("hidden"); wb.innerHTML = "<strong>结构预警：</strong><ul>" + scan.warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join("") + "</ul>"; } else wb.classList.add("hidden");
-        const pb = document.getElementById("tpl-preview-box");
-        if (scan.file_type === "xlsx") {
-          const sh = scan.sheet_names[0];
-          const grid = (scan.excel_grids && scan.excel_grids[sh]) || [];
-          let html = `<p class="preview-meta">工作表：<strong>${escapeHtml(sh)}</strong></p><table><tbody>`;
-          grid.forEach((r) => { html += "<tr>" + r.map((c) => `<td class="${c.is_formula ? "cell-formula" : ""}">${escapeHtml(c.value || "")}</td>`).join("") + "</tr>"; });
-          pb.innerHTML = html + "</tbody></table>";
-        } else {
-          pb.innerHTML = `<div class="empty-state"><p>Word 占位符：${escapeHtml((scan.word_placeholders || []).join("、") || "无")}</p></div>`;
-        }
-        const sp = scan.suggested_spec;
-        document.getElementById("tpl-ledger-mode").value = sp.ledger_mode;
-        document.getElementById("tpl-start-row").value = sp.detail_table.start_row || 7;
-        document.getElementById("tpl-max-rows").value = sp.detail_table.max_rows ?? "";
-        renderBindingRows("tpl-header-bindings", sp.header_fields, true);
-        renderBindingRows("tpl-detail-bindings", sp.detail_table.columns, false);
-        setFeedbackBanner("tpl-feedback", "扫描完成，请核对右侧字段映射后试填或保存新版本。", "success");
+        applyScanResultToEditor(scan, `来源：浏览器上传只读副本（${fi.files[0].name}）· 未自动入库`);
+        setFeedbackBanner("tpl-feedback", "扫描完成，请核对版式预览与右侧字段映射后试填或确认保存。", "success");
       } catch (err) { setFeedbackBanner("tpl-feedback", "模板扫描失败：" + err.message, "error"); showToast(err.message, "error"); }
     };
     document.getElementById("add-header-binding-btn").onclick = () => {
@@ -2068,11 +2856,28 @@
         const name = document.getElementById("tpl-name-input").value.trim();
         if (!name) throw new Error("请填写模板名称");
         const aliases = document.getElementById("tpl-aliases-input").value.split(/[,，]/).map((x) => x.trim()).filter(Boolean);
-        const res = await apiFetch("/api/templates/save", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, aliases, description: "", archived_path: state.scannedTemplate.archived_path, orig_file_sha256: state.scannedTemplate.orig_file_sha256, spec: sp }) });
-        const msg = `已保存模板「${name}」（v${res.version_no}），返回对话即可自动命中！`;
+        const desc = (document.getElementById("tpl-desc-input")?.value || "").trim();
+        const targetTid = document.getElementById("tpl-save-target-select")?.value || state.editingTemplateId || "";
+        const qs = targetTid ? `?template_id=${encodeURIComponent(targetTid)}` : "";
+        const res = await apiFetch(`/api/templates/save${qs}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name,
+            aliases,
+            description: desc,
+            archived_path: state.scannedTemplate.archived_path,
+            orig_file_sha256: state.scannedTemplate.orig_file_sha256,
+            spec: sp,
+          }),
+        });
+        const msg = `已保存模板「${name}」（v${res.version_no}），返回模板库即可预览或在对话中使用！`;
         stEl.textContent = msg; stEl.className = "status-msg";
         setFeedbackBanner("tpl-feedback", msg, "success"); showToast(msg, "success");
         await refreshTemplates();
+        if (state.supportsTemplateInbox) {
+          refreshTemplateInbox().catch(() => {});
+        }
       } catch (err) {
         stEl.textContent = "保存失败：" + err.message; stEl.className = "status-msg";
         setFeedbackBanner("tpl-feedback", "保存失败：" + err.message, "error"); showToast(err.message, "error");

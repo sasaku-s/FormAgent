@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>FormAgent · 智能表单与台账对话工作台</title>
   <!-- 附加版本号防止浏览器命中旧静态资源缓存 -->
-  <link rel="stylesheet" href="/static/styles.css?v=20261220v2h" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261220v2j" />
 </head>
 <body>
   <div class="app-shell">
@@ -119,6 +119,11 @@
 
         <!-- 底部统一输入区 -->
         <div class="composer-wrap">
+          <!-- 从模板库/预览点击「使用此模板填表」后展示的预选模板徽标 -->
+          <div id="selected-tpl-bar" class="selected-tpl-bar hidden" role="status">
+            <span id="selected-tpl-bar-text">已选定模板</span>
+            <button id="clear-selected-tpl-btn" class="btn-link-muted" type="button" aria-label="取消预选模板">× 取消</button>
+          </div>
           <div id="active-draft-bar" class="active-draft-bar hidden">
             <span id="active-draft-bar-text">当前草稿未入账</span>
             <button id="cancel-active-draft-btn" class="btn-link-danger" type="button">放弃草稿</button>
@@ -225,52 +230,134 @@
         </div>
       </section>
 
-      <!-- ==================== 视图 3：模板中心（完整保留既有功能） ==================== -->
+      <!-- ==================== 视图 3：模板中心（模板库预览 + 双入口安全添加） ==================== -->
       <section id="view-templates" class="view-panel view-manage">
         <div class="manage-container">
           <div id="tpl-feedback" class="feedback-banner hidden" role="status"></div>
-          <div class="panel-grid panel-grid-templates">
-            <div class="card">
-              <div class="card-head">
-                <div>
-                  <h2>步骤 1：上传模板并查看只读结构</h2>
-                  <p class="card-desc">支持 .xlsx 与 .docx 格式，保存新模板后返回对话即可自动命中路由。</p>
+
+          <!-- 子视图 A：模板库首页（打开即见已有模板与真实可辨识版式缩略图） -->
+          <div id="tpl-library-view">
+            <div class="tpl-toolbar card">
+              <div class="tpl-toolbar-left">
+                <h2>模板中心</h2>
+                <p class="card-desc">浏览已有模板版式缩略图，点击预览详情并一键选用填表，或添加新模板与升级版本。</p>
+              </div>
+              <div class="tpl-toolbar-actions">
+                <button id="open-tpl-add-btn" class="btn btn-primary" type="button">+ 添加模板</button>
+              </div>
+              <div class="tpl-filter-bar">
+                <input type="search" id="tpl-search-input" class="tpl-search-input" placeholder="搜索模板名称、别称或说明..." aria-label="搜索模板" />
+                <div class="tpl-format-pills" role="group" aria-label="按格式筛选模板">
+                  <button type="button" class="tpl-filter-pill active" data-format="all">全部</button>
+                  <button type="button" class="tpl-filter-pill" data-format="xlsx">Excel</button>
+                  <button type="button" class="tpl-filter-pill" data-format="docx">Word</button>
                 </div>
               </div>
-              <div class="file-action-row">
-                <input type="file" id="tpl-file-input" accept=".xlsx,.docx" />
-                <button id="tpl-scan-btn" class="btn btn-primary" type="button">上传并扫描结构</button>
+            </div>
+            <div id="tpl-library-grid" class="tpl-library-grid">
+              <div class="empty-state card"><p>正在加载模板库...</p></div>
+            </div>
+          </div>
+
+          <!-- 子视图 B：并列双入口添加 / 绑定编辑 / 试填保存（可一键返回模板库） -->
+          <div id="tpl-add-view" class="hidden">
+            <div class="tpl-subview-head">
+              <button id="back-to-tpl-library-btn" class="btn btn-secondary btn-sm" type="button">← 返回模板库</button>
+              <span id="tpl-add-view-title" class="tpl-subview-title">添加模板与字段绑定</span>
+            </div>
+
+            <!-- 步骤 1：并列双入口（上传文件 + 从本机专用收件目录添加） -->
+            <div class="card" style="margin-bottom:14px;">
+              <div class="card-head">
+                <div>
+                  <h2>步骤 1：选择模板来源并预览版式</h2>
+                  <p class="card-desc">支持标准 .xlsx 与 .docx（上限 20 MB）。扫描仅生成只读封存副本用于预览与核对，不会自动入库或修改原件。</p>
+                </div>
               </div>
+              <div class="tpl-add-sources-grid">
+                <!-- 方式一：浏览器上传 -->
+                <div class="tpl-source-panel">
+                  <div class="tpl-source-panel-head">
+                    <span class="tpl-source-badge">方式一</span>
+                    <h3>上传文件</h3>
+                  </div>
+                  <p class="muted">从电脑选取单个 .xlsx 或 .docx 模板文件上传并只读扫描。</p>
+                  <div class="file-action-row" style="margin-top:10px;">
+                    <input type="file" id="tpl-file-input" accept=".xlsx,.docx" />
+                    <button id="tpl-scan-btn" class="btn btn-primary" type="button">上传并预览</button>
+                  </div>
+                </div>
+
+                <!-- 方式二：本机专用收件目录（列表选取或粘贴目录内路径） -->
+                <div id="tpl-inbox-card" class="tpl-source-panel">
+                  <div class="tpl-source-panel-head">
+                    <span class="tpl-source-badge tpl-source-badge-inbox">方式二</span>
+                    <h3>从本机专用收件目录添加</h3>
+                  </div>
+                  <div id="tpl-inbox-compat-note" class="alert-box hidden" style="margin-top:6px;">
+                    当前运行的后台服务暂未加载专用收件目录接口，请重启加载新版服务后使用；仍可使用左侧「上传文件」。
+                  </div>
+                  <div id="tpl-inbox-body">
+                    <div class="tpl-inbox-path-row">
+                      <span class="tpl-inbox-path-label">收件目录：</span>
+                      <code id="tpl-inbox-dir-path" class="tpl-inbox-dir-path">加载中...</code>
+                      <button id="tpl-inbox-copy-btn" class="btn btn-secondary btn-sm" type="button">复制路径</button>
+                      <button id="tpl-inbox-refresh-btn" class="btn btn-ghost btn-sm" type="button">刷新目录</button>
+                    </div>
+                    <div id="tpl-inbox-unsafe-note" class="alert-box hidden" style="margin-top:8px;"></div>
+                    <div id="tpl-inbox-file-list" class="tpl-inbox-file-list">
+                      <div class="empty-state"><p>正在读取收件目录...</p></div>
+                    </div>
+                    <div class="tpl-inbox-paste-row">
+                      <input type="text" id="tpl-inbox-path-input" placeholder="粘贴该收件目录内的文件路径或相对文件名（如 设备巡检.xlsx）" autocomplete="off" />
+                      <button id="tpl-inbox-scan-path-btn" class="btn btn-secondary" type="button">按路径预览</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 统一预警、重名/同内容提醒与完整版式预览 -->
               <div id="tpl-warnings" class="alert-box hidden"></div>
-              <div id="tpl-preview-box" class="preview-scroll">
-                <div class="empty-state"><p>请上传 .xlsx 或 .docx 模板文件，扫描后将在此预览网格或占位符。</p></div>
+              <div id="tpl-duplicate-box" class="question-box hidden"></div>
+              <div id="tpl-scan-source-meta" class="muted hidden" style="margin-top:8px;"></div>
+              <div id="tpl-preview-box" class="tpl-preview-stage">
+                <div class="empty-state"><p>请在上方上传文件，或从专用收件目录选取/粘贴路径后预览完整版式。</p></div>
               </div>
             </div>
 
+            <!-- 步骤 2 & 步骤 3：中文字段绑定 + 试填 + 显式保存 -->
             <div class="card">
               <div class="card-head">
                 <div>
                   <h2>步骤 2：中文绑定字段（免写 JSON）</h2>
-                  <p class="card-desc">检查表头字段与明细列语义角色，避免同一单值角色重复绑定。</p>
+                  <p class="card-desc">核对表头字段与明细列语义角色，避免同一单值角色重复绑定。</p>
                 </div>
               </div>
               <div class="grid-2">
+                <label class="field-label">保存方式
+                  <select id="tpl-save-target-select">
+                    <option value="">新建为独立模板（v1）</option>
+                  </select>
+                </label>
                 <label class="field-label">模板名称<input type="text" id="tpl-name-input" placeholder="例如：设备巡检记录单" /></label>
+              </div>
+              <div class="grid-2">
                 <label class="field-label">台账模式
                   <select id="tpl-ledger-mode">
                     <option value="voucher">单页凭证（超行拦截保草稿）</option>
                     <option value="continuous">连续台账（不限行数）</option>
                   </select>
                 </label>
+                <label class="field-label">台账别称（逗号分隔）<input type="text" id="tpl-aliases-input" placeholder="巡检单,设备检查" /></label>
               </div>
               <div class="grid-2">
-                <label class="field-label">台账别称（逗号分隔）<input type="text" id="tpl-aliases-input" placeholder="巡检单,设备检查" /></label>
                 <label class="field-label">明细起始行 / 最大行数
                   <div class="inline-form">
                     <input type="number" id="tpl-start-row" value="7" min="1" aria-label="明细起始行" />
                     <input type="number" id="tpl-max-rows" value="8" min="1" placeholder="留空不限" aria-label="最大行数" />
                   </div>
                 </label>
+                <label class="field-label">模板说明（可选）<input type="text" id="tpl-desc-input" placeholder="简要说明适用业务场景" /></label>
               </div>
 
               <div class="section-bar">
@@ -290,7 +377,7 @@
               <div class="actions">
                 <button id="tpl-preview-render-btn" class="btn btn-secondary" type="button">试填样例并生成副本</button>
                 <a id="tpl-preview-download-link" class="btn btn-success-outline hidden" download>下载试填副本</a>
-                <button id="tpl-save-version-btn" class="btn btn-primary" type="button">保存为新版本</button>
+                <button id="tpl-save-version-btn" class="btn btn-primary" type="button">确认保存为新版本</button>
               </div>
               <div id="tpl-save-status" class="status-msg hidden"></div>
             </div>
@@ -357,6 +444,10 @@
   <div id="delete-modal-backdrop" class="modal-backdrop delete-backdrop hidden"></div>
   <div id="delete-record-modal" class="detail-modal delete-confirm-modal hidden" role="alertdialog" aria-modal="true" aria-label="确认删除台账单据"></div>
 
-  <script src="/static/app.js?v=20261220v2h"></script>
+  <!-- 模板真实版式预览与版本管理弹窗 -->
+  <div id="tpl-preview-modal-backdrop" class="modal-backdrop hidden"></div>
+  <div id="tpl-preview-modal" class="detail-modal tpl-preview-modal hidden" role="dialog" aria-modal="true" aria-label="模板版式预览"></div>
+
+  <script src="/static/app.js?v=20261220v2i"></script>
 </body>
 </html>

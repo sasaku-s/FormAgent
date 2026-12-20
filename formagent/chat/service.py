@@ -380,6 +380,38 @@ class ChatService:
             )
             return self.get_session_detail(session_id)
 
+        # 3c-ext. 若用户从模板库/预览弹窗显式选定了模板（无活跃草稿且非查询意图），跳过模糊自动选表澄清直接按指定模板生成草稿
+        if selected_template_id and not clarify_action and not has_active_draft and clean_text and intent in ("entry", "clarify"):
+            tpl_info = self.repo.get_template_version(selected_template_id)
+            if not tpl_info:
+                self.repo.append_chat_message(session_id, "assistant", "error", "所选模板不存在或已停用，请重新在模板中心选择。", {})
+                return self.get_session_detail(session_id)
+            ext_res = self._run_extract(tpl_info, clean_text, None, mode)
+            idem_key = _new_idem_key()
+            card_payload = self._build_draft_card_payload(
+                tpl_info,
+                ext_res,
+                idem_key,
+                clean_text,
+                route_reason=f"已按您预选的模板「{tpl_info['name']}」生成待确认草稿",
+            )
+            draft_status = "clarifying" if ext_res.follow_up_questions else "editing"
+            summary_tip = (
+                f"已按您选定的「{tpl_info['name']}」生成草稿，请核对后点击「确认入账并出表」。"
+                if not ext_res.follow_up_questions
+                else f"已按您选定的「{tpl_info['name']}」生成草稿，请继续补充缺失必填项后入账。"
+            )
+            msg = self.repo.append_chat_message(session_id, "assistant", "draft", summary_tip, card_payload)
+            self.repo.update_chat_session_state(
+                session_id,
+                active_draft={**card_payload["draft"], "_draft_message_id": msg["message_id"], "_source_text": clean_text},
+                active_idempotency_key=idem_key,
+                active_draft_status=draft_status,
+                pending_route=None,
+                last_template_id=tpl_info["template_id"],
+            )
+            return self.get_session_detail(session_id)
+
         # 3d. 无法明确判定意图 -> 友好引导
         if intent == "clarify":
             self.repo.append_chat_message(
