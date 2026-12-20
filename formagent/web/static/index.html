@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>FormAgent · 智能表单与台账对话工作台</title>
   <!-- 附加版本号防止浏览器命中旧静态资源缓存 -->
-  <link rel="stylesheet" href="/static/styles.css?v=20261219v2e" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261220v2h" />
 </head>
 <body>
   <div class="app-shell">
@@ -300,25 +300,52 @@
     </div>
   </div>
 
-  <!-- 侧滑模型配置抽屉（仅内存生效，绝不回显明文 Key） -->
+  <!-- 侧滑模型配置抽屉（密钥加密存 Windows 凭据管理器，绝不写浏览器存储或回显明文 Key） -->
   <div id="llm-drawer-backdrop" class="modal-backdrop hidden"></div>
   <aside id="llm-drawer" class="side-drawer hidden" role="dialog" aria-label="兼容模型配置">
     <div class="drawer-head">
       <div>
         <h3>可选 OpenAI 兼容模型配置</h3>
-        <p class="drawer-desc">默认关闭并完全在本机离线运行；启用后仅发送脱敏字段定义与本次输入，严禁外发任何历史台账或查询结果；密钥仅驻留内存不落盘不回显。</p>
+        <p class="drawer-desc">默认离线运行；启用后仅发送脱敏字段定义与本次输入，严禁外发历史台账。选择「记住配置并应用」时密钥加密保存在 Windows 凭据管理器，非敏感地址保存在本机配置文件。</p>
       </div>
       <button id="close-llm-drawer-btn" class="btn btn-ghost btn-sm" type="button">收起 (Esc)</button>
     </div>
+
+    <!-- 当前模型生效来源摘要卡片与降级告警条 -->
+    <div id="llm-source-card" class="llm-source-card">
+      <div class="llm-source-title" id="llm-source-title">本地离线模式 · 数据不出本机</div>
+      <div class="llm-source-meta" id="llm-source-meta">尚未保存持久化配置</div>
+    </div>
+    <div id="llm-restore-warning" class="alert-box hidden" role="alert"></div>
+
     <label class="checkbox-line">
       <input type="checkbox" id="llm-enabled-chk" />
       <span>显式启用兼容模型辅助（选表 / 提取 / 查账规划）</span>
     </label>
-    <label class="field-label">服务地址（Base URL）<input type="text" id="llm-base-url" placeholder="https://api.openai.com/v1" /></label>
-    <label class="field-label">模型名称（Model）<input type="text" id="llm-model" placeholder="gpt-4o-mini" /></label>
-    <label class="field-label">访问密钥（仅内存生效，不回显不落盘）<input type="password" id="llm-api-key" placeholder="sk-..." autocomplete="off" /></label>
-    <div class="actions">
-      <button id="save-llm-cfg-btn" class="btn btn-primary" type="button">应用内存配置</button>
+    <label class="field-label">服务地址（Base URL）<input type="text" id="llm-base-url" placeholder="https://api.openai.com/v1" autocomplete="off" /></label>
+    <div id="llm-url-change-warning" class="alert-box hidden" role="status">检测到服务地址已变更，为防止密钥泄露请重新输入新地址密钥。</div>
+    <label class="field-label">模型名称（Model）<input type="text" id="llm-model" placeholder="gpt-4o-mini" autocomplete="off" /></label>
+    <label class="field-label">访问密钥（绝不回显明文、不写浏览器存储）<input type="password" id="llm-api-key" placeholder="sk-..." autocomplete="new-password" /></label>
+
+    <!-- 连通性测试结果行内反馈 -->
+    <div id="llm-test-result" class="llm-test-result hidden" role="status"></div>
+    <!-- 不支持持久化凭据存储时的原因提示 -->
+    <div id="llm-cred-unsupported-note" class="muted hidden" style="margin-top:6px;"></div>
+
+    <div class="llm-actions-grid">
+      <button id="save-llm-persist-btn" class="btn btn-primary" type="button">记住配置并应用</button>
+      <button id="save-llm-session-btn" class="btn btn-secondary" type="button">仅本次使用</button>
+      <button id="test-llm-conn-btn" class="btn btn-secondary" type="button">测试连接</button>
+      <button id="clear-llm-cfg-btn" class="btn btn-danger-outline" type="button">清除保存配置</button>
+    </div>
+
+    <!-- 清除保存配置页内二次确认气泡（零 window.confirm） -->
+    <div id="llm-clear-confirm-box" class="session-confirm-box hidden" style="margin-top:10px;">
+      <div>将删除 Windows 凭据管理器中的已保存密钥、本机非敏感配置 <code>llm_profile.json</code> 以及当前内存密钥并切回离线模式。确认清除？</div>
+      <div class="session-confirm-actions">
+        <button id="cancel-clear-llm-btn" class="btn btn-ghost btn-sm" type="button">取消</button>
+        <button id="confirm-clear-llm-btn" class="btn btn-danger-sm" type="button">确认清除</button>
+      </div>
     </div>
   </aside>
 
@@ -330,6 +357,6 @@
   <div id="delete-modal-backdrop" class="modal-backdrop delete-backdrop hidden"></div>
   <div id="delete-record-modal" class="detail-modal delete-confirm-modal hidden" role="alertdialog" aria-modal="true" aria-label="确认删除台账单据"></div>
 
-  <script src="/static/app.js?v=20261219v2e"></script>
+  <script src="/static/app.js?v=20261220v2h"></script>
 </body>
 </html>

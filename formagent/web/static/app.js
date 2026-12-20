@@ -23,6 +23,7 @@
     currentMessages: [],
     recordStatuses: {},
     supportsRecordDelete: false,
+    supportsLlmPersist: false,
     ledgerSubTab: "active",
     activeDraftLabel: null,
     pendingDeleteSessionId: null,
@@ -174,8 +175,10 @@
   }
 
   // ==================== 【块 2】状态栏、后端能力探测、模板列表与视图切换 ====================
+  /**
+   * 按后端真实支持情况显隐台账删除/回收站 UI，防止旧后端下出现不可用按钮或 404 请求。
+   */
   function applyDeleteCapabilityUI() {
-    // 根据后端真实能力动态显隐删除/回收站入口，避免旧后端下出现不可用按钮或 404 报错
     const supported = Boolean(state.supportsRecordDelete);
     const subtabs = document.getElementById("ledger-subtabs");
     const compatNote = document.getElementById("ledger-delete-compat-note");
@@ -191,12 +194,15 @@
     }
   }
 
+  /**
+   * 复用单次只读 /openapi.json 请求同时探测「整单软删除」与「模型持久化」两项后端能力。
+   */
   async function detectRecordDeleteSupport() {
-    // 通过只读 /openapi.json 探测后端是否同时具备删除、恢复与回收站列表接口（绝不盲发 404 请求）
     try {
       const resp = await fetch("/openapi.json", { cache: "no-store" });
       if (!resp.ok) {
         state.supportsRecordDelete = false;
+        state.supportsLlmPersist = false;
       } else {
         const spec = await resp.json();
         const paths = spec && spec.paths ? spec.paths : {};
@@ -204,12 +210,132 @@
         const hasRes = Boolean(paths["/api/records/{record_id}/restore"]?.post);
         const hasList = Boolean(paths["/api/records-deleted"]?.get);
         state.supportsRecordDelete = hasDel && hasRes && hasList;
+        state.supportsLlmPersist = Boolean(
+          paths["/api/llm-config/test"]?.post && paths["/api/llm-config/clear"]?.post
+        );
       }
     } catch {
       state.supportsRecordDelete = false;
+      state.supportsLlmPersist = false;
     }
     applyDeleteCapabilityUI();
+    if (state.status) renderLlmDrawerStatus(state.status);
     return state.supportsRecordDelete;
+  }
+
+  /**
+   * 规范化端点 URL 仅用于前端比较“服务地址是否已变动”（用于实时提示重填密钥）。
+   */
+  function normalizeEndpointForCompare(rawUrl) {
+    const t = String(rawUrl || "").trim();
+    if (!t) return "";
+    try {
+      const u = new URL(t);
+      const port = u.port || (u.protocol === "https:" ? "443" : "80");
+      return `${u.protocol}//${u.hostname.toLowerCase()}:${port}${u.pathname.replace(/\/+$/, "")}`;
+    } catch {
+      return t.toLowerCase().replace(/\/+$/, "");
+    }
+  }
+
+  /**
+   * 当用户修改 Base URL 且密钥框为空时，实时提示重填密钥以防跨端点误用旧密钥。
+   */
+  function updateLlmUrlChangeHint() {
+    const warn = document.getElementById("llm-url-change-warning");
+    const keyInp = document.getElementById("llm-api-key");
+    const urlInp = document.getElementById("llm-base-url");
+    if (!warn || !keyInp || !urlInp) return;
+    const data = state.status || {};
+    const hasKnownKey = Boolean(data.llm_has_saved_key || data.llm_has_runtime_key);
+    const oldNorm = normalizeEndpointForCompare(data.llm_base_url || "");
+    const curNorm = normalizeEndpointForCompare(urlInp.value || "");
+    // 仅在已知存在旧密钥且端点确实变动且未输入新密钥时显示黄色警示条
+    const changed = hasKnownKey && Boolean(oldNorm) && curNorm !== oldNorm && !keyInp.value.trim();
+    warn.classList.toggle("hidden", !changed);
+  }
+
+  /**
+   * 根据后端返回的 /api/status 非敏感元状态与能力探测结果渲染模型配置抽屉。
+   * 重点覆盖：强制离线锁定、旧后端禁用防误报、非 Windows 降级提示与保存来源区分。
+   */
+  function renderLlmDrawerStatus(data) {
+    const card = document.getElementById("llm-source-card");
+    const titleEl = document.getElementById("llm-source-title");
+    const metaEl = document.getElementById("llm-source-meta");
+    const warnEl = document.getElementById("llm-restore-warning");
+    const persistBtn = document.getElementById("save-llm-persist-btn");
+    const sessionBtn = document.getElementById("save-llm-session-btn");
+    const unsupNote = document.getElementById("llm-cred-unsupported-note");
+    const keyInp = document.getElementById("llm-api-key");
+    if (!card || !titleEl || !metaEl) return;
+
+    const forcedOff = Boolean(data.llm_forced_offline);
+    const src = forcedOff ? "forced_offline" : (data.llm_source || (data.mode === "llm" ? "session" : "offline"));
+    card.className = "llm-source-card";
+    if (src === "persisted" || (!forcedOff && data.llm_persisted && data.llm_has_saved_key && data.mode === "llm")) {
+      card.classList.add("source-persisted");
+      titleEl.textContent = "已记住配置 · 密钥安全保存在 Windows 凭据管理器";
+    } else if (src === "session") {
+      card.classList.add("source-session");
+      titleEl.textContent = "仅本次运行生效 · 重启后不保留";
+    } else if (src === "forced_offline") {
+      titleEl.textContent = "强制离线模式 · 已禁止启用外部模型";
+    } else if (src === "env") {
+      card.classList.add("source-session");
+      titleEl.textContent = "环境变量配置生效 · 未写入本机配置文件";
+    } else {
+      titleEl.textContent = "本地离线模式 · 数据不出本机";
+    }
+
+    const parts = [];
+    if (data.llm_saved_at) parts.push(`上次保存：${String(data.llm_saved_at).replace("T", " ").slice(0, 19)} UTC`);
+    if (data.llm_has_saved_key) parts.push("凭据管理器已存密钥");
+    else if (data.llm_has_runtime_key) parts.push("仅内存持有密钥");
+    else parts.push("未保存密钥");
+    metaEl.textContent = parts.join(" · ");
+
+    if (warnEl) {
+      if (data.llm_restore_warning) {
+        warnEl.textContent = String(data.llm_restore_warning);
+        warnEl.classList.remove("hidden");
+      } else {
+        warnEl.textContent = "";
+        warnEl.classList.add("hidden");
+      }
+    }
+
+    const canPersistApi = Boolean(state.supportsLlmPersist);
+    const canPersist = (!forcedOff) && canPersistApi && data.credential_store_supported !== false;
+    const testBtn = document.getElementById("test-llm-conn-btn");
+    const clearBtn = document.getElementById("clear-llm-cfg-btn");
+    if (persistBtn) persistBtn.disabled = !canPersist;
+    if (testBtn) testBtn.disabled = forcedOff || !canPersistApi;
+    if (clearBtn) clearBtn.disabled = !canPersistApi;
+    // 强制离线态下同步禁用「仅本次使用」的启用提交，避免用户误操作触发 403
+    if (sessionBtn) sessionBtn.disabled = forcedOff;
+    if (unsupNote) {
+      if (forcedOff) {
+        unsupNote.textContent = "当前服务启动时启用了强制离线（FORMAGENT_FORCE_OFFLINE），如需启用模型或测试连接，请解除强制离线后重启服务；仍可随时执行「清除保存配置」。";
+        unsupNote.classList.remove("hidden");
+      } else if (!canPersistApi) {
+        unsupNote.textContent = "当前运行中的后端尚未重启加载持久化接口，请重启服务后使用永久保存；当前仍可使用『仅本次使用』。";
+        unsupNote.classList.remove("hidden");
+      } else if (data.credential_store_supported === false) {
+        unsupNote.textContent = `${data.credential_store_name || "当前系统不支持加密凭据存储"}，请改用「仅本次使用」。`;
+        unsupNote.classList.remove("hidden");
+      } else {
+        unsupNote.textContent = "";
+        unsupNote.classList.add("hidden");
+      }
+    }
+
+    if (keyInp) {
+      keyInp.placeholder = (data.llm_has_saved_key || data.llm_has_runtime_key)
+        ? "已保存密钥，留空保持不变；更换地址须重新填写"
+        : "sk-...";
+    }
+    updateLlmUrlChangeHint();
   }
 
   async function refreshStatus() {
@@ -229,6 +355,7 @@
     document.getElementById("llm-model").value = data.llm_model || "";
     // 绝不回显明文密钥
     document.getElementById("llm-api-key").value = "";
+    renderLlmDrawerStatus(data);
   }
 
   function refreshQueryCustomFieldOptions() {
@@ -1647,6 +1774,9 @@
     });
     document.getElementById("open-llm-drawer-btn").onclick = () => {
       closeOverlays();
+      document.getElementById("llm-clear-confirm-box")?.classList.add("hidden");
+      document.getElementById("llm-test-result")?.classList.add("hidden");
+      if (state.status) renderLlmDrawerStatus(state.status);
       document.getElementById("llm-drawer").classList.remove("hidden");
       document.getElementById("llm-drawer-backdrop").classList.remove("hidden");
     };
@@ -1658,23 +1788,109 @@
     document.getElementById("ledger-tab-deleted").onclick = () => switchLedgerSubTab("deleted");
     document.getElementById("deleted-template-filter").onchange = () => refreshDeletedRecords().catch((e) => showToast(e.message, "error"));
     document.getElementById("deleted-refresh-btn").onclick = () => refreshDeletedRecords().catch((e) => showToast(e.message, "error"));
-    document.getElementById("save-llm-cfg-btn").onclick = async () => {
+
+    // Base URL 或密钥变化时实时提示是否需要重填密钥
+    document.getElementById("llm-base-url").addEventListener("input", updateLlmUrlChangeHint);
+    document.getElementById("llm-api-key").addEventListener("input", updateLlmUrlChangeHint);
+
+    /**
+     * 提交模型配置更新请求（附带同源自定义头 X-FormAgent-Request: 1）。
+     * persist=true 永久保存前二次核验后端能力与强制离线态，杜绝假成功提示。
+     */
+    const submitLlmConfig = async (persist) => {
+      if (state.status?.llm_forced_offline) {
+        showToast("当前服务处于强制离线模式，禁止启用外部模型或保存启用配置。", "warning", 5000);
+        return;
+      }
+      if (persist && !state.supportsLlmPersist) {
+        showToast("当前运行中的后端尚未重启加载持久化接口，请重启服务后使用永久保存；当前仍可使用『仅本次使用』。", "warning", 5000);
+        return;
+      }
+      const testBox = document.getElementById("llm-test-result");
+      testBox?.classList.add("hidden");
       try {
         await apiFetch("/api/llm-config", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "X-FormAgent-Request": "1",
+          },
           body: JSON.stringify({
             llm_enabled: document.getElementById("llm-enabled-chk").checked,
             llm_base_url: document.getElementById("llm-base-url").value,
             llm_model: document.getElementById("llm-model").value,
             llm_api_key: document.getElementById("llm-api-key").value,
+            persist,
           }),
         });
         await refreshStatus();
-        closeOverlays();
-        showToast("模型运行配置已更新（仅内存生效，未落盘）", "success");
+        document.getElementById("llm-clear-confirm-box")?.classList.add("hidden");
+        showToast(
+          persist
+            ? "已记住配置（密钥加密保存在 Windows 凭据管理器）并应用生效"
+            : "已仅本次运行应用配置（仅内存生效，重启后不保留）",
+          "success",
+          4200
+        );
       } catch (err) {
-        showToast(err.message, "error");
+        showToast(err.message, "error", 5500);
+      }
+    };
+    document.getElementById("save-llm-persist-btn").onclick = () => submitLlmConfig(true);
+    document.getElementById("save-llm-session-btn").onclick = () => submitLlmConfig(false);
+
+    // 连通性测试回调：仅发极简 ping 并展示协议兼容性与耗时，绝不显示密钥
+    document.getElementById("test-llm-conn-btn").onclick = async () => {
+      const btn = document.getElementById("test-llm-conn-btn");
+      const box = document.getElementById("llm-test-result");
+      btn.disabled = true;
+      btn.textContent = "测试中...";
+      box.className = "llm-test-result";
+      box.textContent = "正在发送极简连通性探测（零历史台账）...";
+      box.classList.remove("hidden");
+      try {
+        const res = await apiFetch("/api/llm-config/test", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-FormAgent-Request": "1",
+          },
+          body: JSON.stringify({
+            llm_base_url: document.getElementById("llm-base-url").value,
+            llm_model: document.getElementById("llm-model").value,
+            llm_api_key: document.getElementById("llm-api-key").value,
+          }),
+        });
+        box.className = "llm-test-result " + (res.ok ? "ok" : "fail");
+        box.textContent = res.message || (res.ok ? "连接成功" : "连接失败");
+      } catch (err) {
+        box.className = "llm-test-result fail";
+        box.textContent = err.message;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "测试连接";
+      }
+    };
+
+    // 清除保存配置回调：展开页内二次确认气泡（零 window.confirm），确认后同步清理凭据/文件/内存
+    document.getElementById("clear-llm-cfg-btn").onclick = () => {
+      document.getElementById("llm-clear-confirm-box").classList.remove("hidden");
+    };
+    document.getElementById("cancel-clear-llm-btn").onclick = () => {
+      document.getElementById("llm-clear-confirm-box").classList.add("hidden");
+    };
+    document.getElementById("confirm-clear-llm-btn").onclick = async () => {
+      try {
+        await apiFetch("/api/llm-config/clear", {
+          method: "POST",
+          headers: { "X-FormAgent-Request": "1" },
+        });
+        document.getElementById("llm-clear-confirm-box").classList.add("hidden");
+        document.getElementById("llm-test-result").classList.add("hidden");
+        await refreshStatus();
+        showToast("已清除已保存密钥、本机配置文件与内存配置，已切回离线模式", "success", 4500);
+      } catch (err) {
+        showToast("清除配置失败：" + err.message, "error", 5500);
       }
     };
 

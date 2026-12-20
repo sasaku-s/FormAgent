@@ -25,18 +25,41 @@ from __future__ import annotations
 import shutil  # 保存上传文件流至临时目录
 import tempfile  # 创建安全临时上传文件
 import threading  # 同幂等键进程内并发串行锁
+import time  # 计算连通性探测耗时
 from contextlib import asynccontextmanager  # FastAPI 生命周期管理
 from dataclasses import replace  # 内存更新可选模型运行期配置
 from pathlib import Path  # 安全路径处理
 from typing import Any  # 通用类型标注
+from urllib.parse import urlsplit  # 解析 Origin / Referer 执行同源校验
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile  # Web 框架与上传组件
+import httpx  # 执行短超时禁用重定向的连通性探测
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile  # Web 框架与上传组件
 from fastapi.responses import FileResponse, HTMLResponse  # 文件下载与首页响应
 from fastapi.staticfiles import StaticFiles  # 静态资源挂载
 from pydantic import BaseModel  # 运行期局部请求模型
 
 from formagent.chat.service import ChatService  # V2 统一对话编排服务
 from formagent.config import Settings, load_settings  # 配置加载
+from formagent.config_store import (  # V2 模型配置持久化、双层端点绑定与 Windows 凭据管理器后端
+    CredentialStore,
+    CredentialStoreError,
+    build_credential_target,
+    create_default_credential_store,
+    delete_llm_profile,
+    endpoint_fingerprint,
+    endpoint_identity,
+    get_llm_profile_path,
+    instance_target_prefix,
+    is_truthy_env,
+    is_valid_target_for_instance,
+    load_llm_profile,
+    read_bound_secret,
+    restore_settings_on_startup,
+    save_llm_profile,
+    scrub_secret,
+    validate_and_normalize_base_url,
+    write_bound_secret,
+)
 from formagent.db.connection import DatabaseManager  # 数据库连接管理
 from formagent.db.repository import FormRepository  # 核心仓储
 from formagent.extraction.context_hook import NoopContextProvider  # 预留知识库只读钩子
@@ -92,12 +115,63 @@ class _PreviewRenderReq(BaseModel):
 
 
 class _RuntimeLlmConfigReq(BaseModel):
-    """运行期内存切换兼容模型配置请求体（不落盘密钥）。"""
+    """模型配置更新请求体（persist=False 仅驻留内存，persist=True 写入凭据管理器与非敏感 JSON）。"""
 
     llm_enabled: bool = False
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_model: str = ""
+    persist: bool = False
+
+
+class _TestLlmConfigReq(BaseModel):
+    """模型连通性测试请求体（仅发送极简 ping，零业务数据与密钥回显）。"""
+
+    llm_base_url: str = ""
+    llm_api_key: str = ""
+    llm_model: str = ""
+
+
+def _validate_same_host_url(raw_origin_or_ref: str, host_header: str, label: str) -> None:
+    """校验 Origin 或 Referer 精确匹配当前本机 Host（防跨站域名、跨端口与 null 伪造）。"""
+    cleaned = (raw_origin_or_ref or "").strip()
+    if not cleaned or cleaned.lower() == "null":
+        raise HTTPException(status_code=403, detail=f"已拒绝可疑跨站请求（非法 {label} 头）。")
+    parsed = urlsplit(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    hostname = (parsed.hostname or "").lower()
+    netloc = (parsed.netloc or "").lower()
+    if scheme not in ("http", "https") or hostname not in ("127.0.0.1", "localhost"):
+        raise HTTPException(status_code=403, detail=f"已拒绝跨站请求（{label} 非本机回环地址）。")
+    if netloc != (host_header or "").strip().lower():
+        raise HTTPException(status_code=403, detail=f"已拒绝跨站请求（{label} 与当前 Host 不一致）。")
+
+
+def _assert_local_same_origin(request: Request) -> None:
+    """
+    敏感模型配置接口同源与防 CSRF 守卫。
+
+    校验逻辑：
+        1. 必须携带自定义请求头 X-FormAgent-Request: 1（阻止浏览器简单跨站请求）；
+        2. 若存在 Sec-Fetch-Site，仅允许 same-origin 或 none；
+        3. 若存在 Origin（或无 Origin 但有 Referer），必须为本机回环且 netloc 与 Host 精确一致。
+    """
+    if request.headers.get("x-formagent-request", "").strip() != "1":
+        raise HTTPException(status_code=403, detail="已拒绝未经授权的跨站请求（缺少 X-FormAgent-Request 头）。")
+
+    sec_fetch = request.headers.get("sec-fetch-site", "").strip().lower()
+    if sec_fetch and sec_fetch not in ("same-origin", "none"):
+        raise HTTPException(status_code=403, detail=f"已拒绝跨站请求（Sec-Fetch-Site={sec_fetch}）。")
+
+    host_header = request.headers.get("host", "").strip()
+    origin = request.headers.get("origin")
+    if origin is not None:
+        _validate_same_host_url(origin, host_header, "Origin")
+        return
+
+    referer = request.headers.get("referer")
+    if referer is not None:
+        _validate_same_host_url(referer, host_header, "Referer")
 
 
 def _ensure_under_dir(target: Path, allowed_root: Path) -> Path:
@@ -123,12 +197,16 @@ def _ensure_under_dir(target: Path, allowed_root: Path) -> Path:
 
 
 # ==================== 【块 3】FastAPI 应用工厂与生命周期管理 ====================
-def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
+def create_app(
+    data_dir_override: str | Path | None = None,
+    credential_store: CredentialStore | None = None,
+) -> FastAPI:
     """
     创建并装配 FormAgent FastAPI 应用实例。
 
     参数：
         data_dir_override: 可选的数据目录覆盖路径（便于测试隔离）。
+        credential_store: 可选凭据存储后端注入（测试可模拟非 Windows 或存储故障）。
 
     返回值：
         配置完成的 FastAPI 实例。
@@ -138,6 +216,8 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
     # 按 idempotency_key 粒度的并发锁表，防止同键并发请求互相覆写或触发 WinError 32
     idem_locks_guard = threading.Lock()
     idem_locks: dict[str, threading.Lock] = {}
+    # 模型配置保存/清除/状态读取互斥锁，防止并发保存与清除交错导致端点与密钥错配
+    llm_config_lock = threading.Lock()
 
     def _get_idem_lock(key: str) -> threading.Lock:
         """
@@ -157,12 +237,16 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
             return lock
 
     init_settings = load_settings(data_dir_override=data_dir_override)
+    cred_store: CredentialStore = (
+        credential_store if credential_store is not None else create_default_credential_store()
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        """应用启动与关闭生命周期钩子：初始化库表、执行恢复并清理连接池。"""
-        settings: Settings = init_settings
-        settings.ensure_directories()
+        """应用启动与关闭生命周期钩子：初始化库表、恢复持久化模型配置、执行恢复并清理连接池。"""
+        init_settings.ensure_directories()
+        # 按优先级恢复用户明确保存的模型配置（强制离线 > 持久化配置 > 环境变量/默认离线）
+        settings, llm_meta = restore_settings_on_startup(init_settings, cred_store)
         db = DatabaseManager(settings.db_path)
         db.initialize()
         repo = FormRepository(db)
@@ -184,6 +268,8 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
         state.update(
             {
                 "settings": settings,
+                "cred_store": cred_store,
+                "llm_meta": llm_meta,
                 "db": db,
                 "repo": repo,
                 "http_pool": http_pool,
@@ -218,43 +304,487 @@ def create_app(data_dir_override: str | Path | None = None) -> FastAPI:
             headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
         )
 
-    @app.get("/api/status")
-    def get_status() -> dict[str, Any]:
-        """返回当前运行模式、数据目录摘要与启动恢复统计（不返回密钥）。"""
+    def _is_forced_offline() -> bool:
+        """判定当前实例是否处于强制离线态（启动快照或进程环境任一为真均拦截启用与外发）。"""
+        meta = state.get("llm_meta") or {}
+        return bool(meta.get("llm_forced_offline") or is_truthy_env("FORMAGENT_FORCE_OFFLINE"))
+
+    def _resolve_reusable_key_locked(norm_url: str, incoming_key: str) -> tuple[str, bool]:
+        """
+        在 llm_config_lock 保护下解析待使用的 API Key。
+
+        安全约束：
+            仅当新地址与密钥绑定的端点精确一致时才允许复用；
+            从凭据管理器读取时二次校验目标名合法性与密文信封内 endpoint。
+        """
+        if incoming_key:
+            return (incoming_key, False)
+        cur: Settings = state["settings"]
+        meta: dict[str, Any] = state["llm_meta"]
+        target_id = endpoint_identity(norm_url)
+        cur_id = endpoint_identity(cur.llm_base_url)
+        saved_id = endpoint_identity(meta.get("saved_base_url") or "")
+
+        # 仅在与当前内存密钥绑定的端点完全一致时复用内存密钥
+        if cur.llm_api_key and target_id is not None and target_id == cur_id:
+            return (cur.llm_api_key, False)
+
+        # 若与已保存配置端点完全一致，校验四段式目标名与信封 endpoint 后按需读取
+        if meta.get("llm_has_saved_key") and target_id is not None and target_id == saved_id:
+            store: CredentialStore = state["cred_store"]
+            saved_target = str(meta.get("credential_target") or "")
+            if is_valid_target_for_instance(saved_target, cur.data_dir, base_url=norm_url):
+                try:
+                    saved_key = read_bound_secret(store, saved_target, norm_url)
+                    if saved_key:
+                        return (saved_key, False)
+                except CredentialStoreError:
+                    pass
+
+        # 若存在历史地址但本次地址已变更且未填新密钥，明确标记为换地址拦截
+        has_any_old_url = bool(cur_id or saved_id)
+        if has_any_old_url and target_id is not None and target_id != cur_id and target_id != saved_id:
+            return ("", True)
+        return ("", False)
+
+    def _build_status_locked() -> dict[str, Any]:
+        """在 llm_config_lock 保护下构建不含任何密钥的非敏感运行状态快照。"""
         s: Settings = state["settings"]
         db: DatabaseManager = state["db"]
-        llm_ready = bool(s.llm_enabled and s.llm_base_url and s.llm_api_key and s.llm_model)
+        store: CredentialStore = state["cred_store"]
+        meta: dict[str, Any] = state["llm_meta"]
+        forced_off = _is_forced_offline()
+        llm_ready = bool(
+            (not forced_off)
+            and s.llm_enabled
+            and s.llm_base_url
+            and s.llm_api_key
+            and s.llm_model
+        )
         return {
             "mode": "llm" if llm_ready else "offline",
             "mode_label": f"兼容模型模式（{s.llm_model}）" if llm_ready else "离线规则演示模式 · 零外部发送",
-            "llm_enabled": s.llm_enabled,
+            "llm_enabled": False if forced_off else s.llm_enabled,
             "llm_configured": llm_ready,
+            "llm_forced_offline": forced_off,
             "llm_base_url": s.llm_base_url,
             "llm_model": s.llm_model,
+            "llm_persisted": bool(meta.get("llm_persisted")),
+            "llm_has_saved_key": bool(meta.get("llm_has_saved_key")),
+            "llm_has_runtime_key": bool(s.llm_api_key),
+            "llm_source": "forced_offline" if forced_off else str(meta.get("llm_source") or ("session" if llm_ready else "offline")),
+            "credential_store_supported": bool(store.supported),
+            "credential_store_name": store.backend_name,
+            "llm_restore_warning": meta.get("llm_restore_warning"),
+            "llm_saved_at": meta.get("llm_saved_at"),
             "timezone": s.timezone,
             "data_dir": str(s.data_dir),
             "cache_epoch": db.cache_epoch,
             "recovery_summary": state["recovery_summary"],
         }
 
+    @app.get("/api/status")
+    def get_status() -> dict[str, Any]:
+        """返回当前运行模式、持久化非敏感状态与启动恢复统计（严禁返回密钥或密钥片段）。"""
+        with llm_config_lock:
+            return _build_status_locked()
+
     @app.post("/api/llm-config")
-    def update_runtime_llm_config(req: _RuntimeLlmConfigReq) -> dict[str, Any]:
-        """在内存中更新可选兼容模型开关与配置（绝不写入磁盘；关闭且未传新 Key 时同步清空内存密钥）。"""
-        cur: Settings = state["settings"]
+    def update_runtime_llm_config(req: _RuntimeLlmConfigReq, request: Request) -> dict[str, Any]:
+        """
+        更新模型配置（严格区分 persist=True 写时复制永久保存 与 persist=False 仅本次内存生效）。
+
+        安全规则：
+            1. 校验同源与 X-FormAgent-Request 请求头；
+            2. 强制离线模式下严禁启用外部模型或执行持久化保存（HTTP 403）；
+            3. 校验并规范化 Base URL；更换服务地址且未填写新密钥时拒绝沿用旧密钥；
+            4. persist=True 采用写时复制：先写新随机槽位 new_target，再原子写 llm_profile.json；
+               若写盘失败仅回滚 new_target，完整保留可用旧配置 A；成功后尽力清理旧槽位。
+        """
+        _assert_local_same_origin(request)
+        raw_url = req.llm_base_url.strip()
+        norm_url = ""
+        if raw_url:
+            try:
+                norm_url = validate_and_normalize_base_url(raw_url)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         incoming_key = req.llm_api_key.strip()
-        # 关闭模型且未显式传入新密钥时，主动清空内存残留密钥保障卫生
-        next_key = "" if (not req.llm_enabled and not incoming_key) else (incoming_key or cur.llm_api_key)
-        updated = replace(
-            cur,
-            llm_enabled=req.llm_enabled,
-            llm_base_url=req.llm_base_url.strip().rstrip("/"),
-            llm_api_key=next_key,
-            llm_model=req.llm_model.strip(),
-        )
-        state["settings"] = updated
-        state["integration"].settings = updated
-        state["chat_service"].settings = updated
-        return get_status()
+        model_clean = req.llm_model.strip()
+
+        with llm_config_lock:
+            if _is_forced_offline() and (req.llm_enabled or req.persist):
+                raise HTTPException(
+                    status_code=403,
+                    detail="当前服务处于强制离线模式（FORMAGENT_FORCE_OFFLINE），运行期禁止启用外部模型或保存启用配置；请解除强制离线后重启服务。",
+                )
+
+            cur: Settings = state["settings"]
+            store: CredentialStore = state["cred_store"]
+            meta: dict[str, Any] = state["llm_meta"]
+
+            # 仅在非持久化且关闭开关且未填新密钥时，允许切换回纯离线并清空内存密钥
+            if not req.persist and not req.llm_enabled and not incoming_key:
+                updated = replace(
+                    cur,
+                    llm_enabled=False,
+                    llm_base_url=norm_url,
+                    llm_api_key="",
+                    llm_model=model_clean,
+                )
+                state["settings"] = updated
+                state["integration"].settings = updated
+                state["chat_service"].settings = updated
+                meta["llm_source"] = "forced_offline" if _is_forced_offline() else "offline"
+                return _build_status_locked()
+
+            # 解析密钥并严格阻断跨端点沿用旧密钥
+            resolved_key, changed_without_key = _resolve_reusable_key_locked(norm_url, incoming_key)
+            if changed_without_key:
+                raise HTTPException(
+                    status_code=400,
+                    detail="检测到服务地址已更换，出于安全保护不会沿用旧地址密钥，请重新输入新地址对应的访问密钥。",
+                )
+
+            if req.llm_enabled:
+                if not norm_url:
+                    raise HTTPException(status_code=400, detail="启用兼容模型时必须填写服务地址（Base URL）。")
+                if not model_clean:
+                    raise HTTPException(status_code=400, detail="启用兼容模型时必须填写模型名称（Model）。")
+                if not resolved_key:
+                    raise HTTPException(status_code=400, detail="启用兼容模型时必须填写访问密钥（API Key）。")
+
+            if req.persist:
+                if not store.supported:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"{store.backend_name}，无法永久保存密钥，请改用「仅本次使用」。",
+                    )
+                if not norm_url or not model_clean:
+                    raise HTTPException(status_code=400, detail="记住配置时需填写合法的服务地址与模型名称。")
+                if not resolved_key:
+                    raise HTTPException(status_code=400, detail="记住配置时必须提供访问密钥以加密保存至 Windows 凭据管理器。")
+
+                # 写时复制：永远生成全新随机槽位 new_target，绝不原地覆写正在使用的旧槽位 old_target
+                old_target = str(meta.get("credential_target") or "")
+                ep_hash = endpoint_fingerprint(norm_url)
+                new_target = build_credential_target(cur.data_dir, norm_url)
+
+                # Step 1：先向新槽位写入带规范端点绑定的加密信封
+                try:
+                    write_bound_secret(store, new_target, norm_url, resolved_key)
+                except CredentialStoreError as exc:
+                    safe_msg = scrub_secret(str(exc), resolved_key, incoming_key)
+                    raise HTTPException(status_code=500, detail=safe_msg) from exc
+
+                # Step 2：原子写入 llm_profile.json；失败时仅清理新建孤儿 new_target，保留旧配置 A 完好可用
+                try:
+                    profile = save_llm_profile(
+                        cur.data_dir,
+                        enabled=bool(req.llm_enabled),
+                        base_url=norm_url,
+                        model=model_clean,
+                        endpoint_fingerprint=ep_hash,
+                        credential_target=new_target,
+                    )
+                except OSError as exc:
+                    try:
+                        store.delete(new_target)
+                    except CredentialStoreError:
+                        pass
+                    safe_err = scrub_secret(str(exc), resolved_key, incoming_key)
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"保存模型配置文件失败（{type(exc).__name__}：{safe_err[:120]}），原已保存配置未受影响。",
+                    ) from exc
+
+                # Step 3：提交新内存态并尽力清理不再使用的旧槽位（清理失败不回滚已成功的新配置）
+                cleanup_warn: str | None = None
+                if old_target and old_target != new_target and is_valid_target_for_instance(old_target, cur.data_dir):
+                    try:
+                        store.delete(old_target)
+                    except CredentialStoreError:
+                        cleanup_warn = "新配置已生效，但旧凭据槽位自动清理未成功，如需彻底清理可稍后执行「清除保存配置」。"
+
+                updated = replace(
+                    cur,
+                    llm_enabled=bool(req.llm_enabled),
+                    llm_base_url=norm_url,
+                    llm_api_key=resolved_key,
+                    llm_model=model_clean,
+                )
+                state["settings"] = updated
+                state["integration"].settings = updated
+                state["chat_service"].settings = updated
+                meta.update(
+                    {
+                        "llm_persisted": True,
+                        "llm_has_saved_key": True,
+                        "llm_source": "persisted" if req.llm_enabled else "offline",
+                        "llm_restore_warning": cleanup_warn,
+                        "llm_saved_at": profile["updated_at"],
+                        "saved_base_url": norm_url,
+                        "saved_endpoint_fingerprint": ep_hash,
+                        "credential_target": new_target,
+                    }
+                )
+                return _build_status_locked()
+
+            # persist=False：仅本次运行内存生效，绝不修改磁盘配置文件或凭据管理器
+            updated = replace(
+                cur,
+                llm_enabled=bool(req.llm_enabled),
+                llm_base_url=norm_url,
+                llm_api_key=resolved_key,
+                llm_model=model_clean,
+            )
+            state["settings"] = updated
+            state["integration"].settings = updated
+            state["chat_service"].settings = updated
+            llm_ready = bool(updated.llm_enabled and updated.llm_base_url and updated.llm_api_key and updated.llm_model)
+            meta["llm_source"] = "session" if llm_ready else "offline"
+            return _build_status_locked()
+
+    @app.post("/api/llm-config/test")
+    def test_llm_config(req: _TestLlmConfigReq, request: Request) -> dict[str, Any]:
+        """
+        向目标兼容端点发送极简 ping 探测真实连通性与 OpenAI 协议兼容性。
+
+        安全规则：
+            - 强制离线模式下直接 HTTP 403 零外发；
+            - 仅在 llm_config_lock 锁内提取只读密钥，锁外发网络请求避免阻塞并发接口；
+            - 禁 3xx 重定向、校验 HTTP 2xx 确为合法 Chat Completions JSON 结构、错误体绝不透传上游原文。
+        """
+        _assert_local_same_origin(request)
+        try:
+            norm_url = validate_and_normalize_base_url(req.llm_base_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        model_clean = req.llm_model.strip()
+        if not model_clean:
+            raise HTTPException(status_code=400, detail="请先填写模型名称（Model）后再测试连接。")
+
+        incoming_key = req.llm_api_key.strip()
+        with llm_config_lock:
+            if _is_forced_offline():
+                raise HTTPException(
+                    status_code=403,
+                    detail="当前服务处于强制离线模式（FORMAGENT_FORCE_OFFLINE），禁止发起任何外部连通性测试请求。",
+                )
+            resolved_key, changed_without_key = _resolve_reusable_key_locked(norm_url, incoming_key)
+
+        if changed_without_key:
+            raise HTTPException(
+                status_code=400,
+                detail="服务地址与已保存地址不一致，出于安全保护不会沿用旧密钥，请重新输入密钥后再测试连接。",
+            )
+        if not resolved_key:
+            raise HTTPException(status_code=400, detail="请先输入访问密钥（API Key）后再测试连接。")
+
+        endpoint = f"{norm_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {resolved_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": model_clean,
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 1,
+            "temperature": 0,
+        }
+        start_t = time.monotonic()
+        try:
+            with httpx.Client(
+                timeout=httpx.Timeout(12.0),
+                trust_env=False,
+                follow_redirects=False,
+            ) as client:
+                resp = client.post(endpoint, headers=headers, json=payload)
+            latency_ms = int((time.monotonic() - start_t) * 1000)
+
+            if 300 <= resp.status_code < 400:
+                return {
+                    "ok": False,
+                    "status_code": resp.status_code,
+                    "latency_ms": latency_ms,
+                    "message": f"上游地址返回重定向（HTTP {resp.status_code}），已拒绝跟随跳转以防密钥泄露，请直接填写最终端点地址。",
+                }
+            if 200 <= resp.status_code < 300:
+                # 严禁仅凭 HTTP 200 判成功，必须核验为 OpenAI Chat Completions 兼容 JSON 结构
+                try:
+                    body = resp.json()
+                except Exception:
+                    return {
+                        "ok": False,
+                        "status_code": resp.status_code,
+                        "latency_ms": latency_ms,
+                        "message": "端点返回 HTTP 200 但响应不是合法 JSON（可能不是 OpenAI 兼容接口），请检查 Base URL。",
+                    }
+                choices = body.get("choices") if isinstance(body, dict) else None
+                valid_proto = (
+                    isinstance(choices, list)
+                    and len(choices) > 0
+                    and isinstance(choices[0], dict)
+                    and any(k in choices[0] for k in ("message", "text", "delta"))
+                )
+                if not valid_proto:
+                    return {
+                        "ok": False,
+                        "status_code": resp.status_code,
+                        "latency_ms": latency_ms,
+                        "message": "端点返回 HTTP 200 但响应结构不符合 OpenAI Chat Completions 兼容协议（缺少有效 choices），请检查接口路径。",
+                    }
+                return {
+                    "ok": True,
+                    "status_code": resp.status_code,
+                    "latency_ms": latency_ms,
+                    "message": f"连接成功且协议兼容（HTTP {resp.status_code}，耗时 {latency_ms} ms）。",
+                }
+            if resp.status_code in (401, 403):
+                return {
+                    "ok": False,
+                    "status_code": resp.status_code,
+                    "latency_ms": latency_ms,
+                    "message": f"鉴权失败（HTTP {resp.status_code}），请核对访问密钥是否有效或是否有权访问该模型。",
+                }
+            if resp.status_code == 404:
+                return {
+                    "ok": False,
+                    "status_code": resp.status_code,
+                    "latency_ms": latency_ms,
+                    "message": "端点路径不存在（HTTP 404），请确认 Base URL 是否包含 /v1。",
+                }
+            # 绝不直接回显上游 5xx/4xx 原始 body，防止上游异常把请求头密钥回显出来
+            return {
+                "ok": False,
+                "status_code": resp.status_code,
+                "latency_ms": latency_ms,
+                "message": f"上游返回异常状态（HTTP {resp.status_code}），请检查服务地址与模型名称。",
+            }
+        except httpx.TimeoutException:
+            latency_ms = int((time.monotonic() - start_t) * 1000)
+            return {
+                "ok": False,
+                "status_code": None,
+                "latency_ms": latency_ms,
+                "message": f"连接超时（已等待 {latency_ms} ms），请检查网络或服务地址。",
+            }
+        except Exception as exc:
+            latency_ms = int((time.monotonic() - start_t) * 1000)
+            safe_detail = scrub_secret(str(exc), resolved_key, incoming_key)
+            return {
+                "ok": False,
+                "status_code": None,
+                "latency_ms": latency_ms,
+                "message": f"连接失败：{type(exc).__name__}（{safe_detail[:120]}）",
+            }
+
+    @app.post("/api/llm-config/clear")
+    def clear_llm_config(request: Request) -> dict[str, Any]:
+        """
+        彻底清除已保存凭据、llm_profile.json 与内存密钥（内存优先清零，部分失败精准汇报）。
+        """
+        _assert_local_same_origin(request)
+        with llm_config_lock:
+            cur: Settings = state["settings"]
+            store: CredentialStore = state["cred_store"]
+            meta: dict[str, Any] = state["llm_meta"]
+            old_key = cur.llm_api_key
+            old_target = str(meta.get("credential_target") or "")
+
+            # 第一步无条件先清空内存密钥并退回离线，确保即使外部删除失败也不会继续持有或外发旧密钥
+            updated = replace(
+                cur,
+                llm_enabled=False,
+                llm_base_url="",
+                llm_api_key="",
+                llm_model="",
+            )
+            state["settings"] = updated
+            state["integration"].settings = updated
+            state["chat_service"].settings = updated
+
+            cred_errs: list[str] = []
+            enum_err: str | None = None
+            file_err: str | None = None
+            cred_deleted_count = 0
+            file_deleted = False
+
+            # 收集本实例全部合法待删目标（兼容强制离线态 meta 为空 & 历史旧槽位残留）
+            targets_to_delete: set[str] = set()
+            if old_target and is_valid_target_for_instance(old_target, cur.data_dir):
+                targets_to_delete.add(old_target)
+
+            disk_profile, _ = load_llm_profile(cur.data_dir)
+            if disk_profile is not None:
+                disk_tgt = str(disk_profile.get("credential_target") or "").strip()
+                if disk_tgt and is_valid_target_for_instance(disk_tgt, cur.data_dir, base_url=disk_profile["base_url"]):
+                    targets_to_delete.add(disk_tgt)
+
+            try:
+                prefix_pat = f"{instance_target_prefix(cur.data_dir)}*"
+                for found_tgt in store.enumerate_targets(prefix_pat):
+                    if is_valid_target_for_instance(found_tgt, cur.data_dir):
+                        targets_to_delete.add(found_tgt)
+            except CredentialStoreError as exc:
+                enum_err = scrub_secret(str(exc), old_key)
+
+            failed_targets: list[str] = []
+            for tgt in sorted(targets_to_delete):
+                try:
+                    if store.delete(tgt):
+                        cred_deleted_count += 1
+                except CredentialStoreError as exc:
+                    failed_targets.append(tgt)
+                    cred_errs.append(scrub_secret(str(exc), old_key))
+
+            try:
+                file_deleted = delete_llm_profile(cur.data_dir)
+            except OSError as exc:
+                file_err = scrub_secret(f"{type(exc).__name__}：{str(exc)[:100]}", old_key)
+
+            profile_still_exists = get_llm_profile_path(cur.data_dir).exists()
+            has_cred_left = bool(failed_targets or enum_err)
+            meta.update(
+                {
+                    "llm_persisted": profile_still_exists,
+                    "llm_has_saved_key": has_cred_left,
+                    "llm_source": "forced_offline" if _is_forced_offline() else "offline",
+                    "llm_saved_at": meta.get("llm_saved_at") if profile_still_exists else None,
+                    "saved_base_url": meta.get("saved_base_url") if profile_still_exists else "",
+                    "saved_endpoint_fingerprint": meta.get("saved_endpoint_fingerprint") if profile_still_exists else "",
+                    "credential_target": failed_targets[0] if failed_targets else "",
+                }
+            )
+
+            if enum_err or cred_errs or file_err:
+                done_parts = ["内存密钥已清空并切回离线"]
+                if not cred_errs and not enum_err:
+                    done_parts.append(f"已删除 {cred_deleted_count} 个凭据条目" if cred_deleted_count else "无待删凭据条目")
+                elif cred_deleted_count:
+                    done_parts.append(f"已删除 {cred_deleted_count} 个凭据条目")
+                if not file_err:
+                    done_parts.append("已删除配置文件" if file_deleted else "无待删配置文件")
+                fail_parts = []
+                if enum_err:
+                    fail_parts.append(f"枚举本实例凭据失败（{enum_err}）")
+                if cred_errs:
+                    fail_parts.append(f"删除 Windows 凭据失败（{'；'.join(cred_errs)}）")
+                if file_err:
+                    fail_parts.append(f"删除配置文件失败（{file_err}）")
+                msg = f"清除未完全成功：{'、'.join(done_parts)}；失败项：{'；'.join(fail_parts)}。"
+                meta["llm_restore_warning"] = msg
+                raise HTTPException(status_code=500, detail=msg)
+
+            meta["llm_restore_warning"] = None
+            return {
+                "cleared": True,
+                "partial_failure": False,
+                "deleted_targets_count": cred_deleted_count,
+                **_build_status_locked(),
+            }
 
     # ---------- 3.2 模板中心接口 ----------
     @app.get("/api/templates")

@@ -61,11 +61,12 @@ class HttpClientPool:
         if self._client is None or self._client.is_closed:
             with self._lock:
                 if self._client is None or self._client.is_closed:
-                    # 禁用 trust_env 防止宿主系统 SOCKS 代理环境变量干扰
+                    # 禁用 trust_env 防止代理干扰；显式禁用自动重定向防止 Bearer 密钥泄露至第三方跳转目标
                     self._client = httpx.Client(
                         timeout=httpx.Timeout(self._timeout),
                         limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
                         trust_env=False,
+                        follow_redirects=False,
                     )
         return self._client
 

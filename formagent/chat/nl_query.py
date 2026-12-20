@@ -30,6 +30,7 @@ from zoneinfo import ZoneInfo  # 项目时区
 
 from formagent.chat.router import is_security_probe, route_template  # 安全拦截与动态路由
 from formagent.config import Settings  # 运行配置
+from formagent.config_store import scrub_secret  # 异常信息密钥脱敏
 from formagent.extraction.http_client import HttpClientPool  # 连接池
 from formagent.query.engine import QueryEngine  # 权威只读查账引擎
 from formagent.schemas import FieldFilter, QuerySpec, TemplateSpec  # 查询契约
@@ -240,8 +241,13 @@ def _try_llm_query_plan(
     try:
         client = http_pool.get_client()
         resp = client.post(endpoint, headers=headers, json={**body, "response_format": {"type": "json_object"}})
+        # 严禁跟随 3xx 重定向，防止把 Bearer 密钥泄露至第三方目标
+        if 300 <= resp.status_code < 400:
+            return None
         if resp.status_code in (400, 422):
             resp = client.post(endpoint, headers=headers, json=body)
+            if 300 <= resp.status_code < 400:
+                return None
         resp.raise_for_status()
         content = resp.json()["choices"][0]["message"]["content"].strip()
         m = re.match(r"^```(?:json)?\s*(.*?)\s*```$", content, flags=re.DOTALL | re.IGNORECASE)
@@ -250,7 +256,9 @@ def _try_llm_query_plan(
         parsed = json.loads(content)
         if isinstance(parsed, dict):
             return parsed
-    except Exception:
+    except Exception as exc:
+        # 异常脱敏后静默回退本地规则查账规划，绝不外泄密钥
+        _ = scrub_secret(str(exc), settings.llm_api_key)
         return None
     return None
 

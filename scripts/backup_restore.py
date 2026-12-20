@@ -9,6 +9,7 @@ FormAgent 数据目录一致性在线热备与恢复抽检脚本。
 
 核心边界：
     - 严禁直接 cp/copy 正在写入 WAL 模式的 SQLite 文件，必须走 sqlite3.Connection.backup()。
+    - 仅打包数据库与 templates/imports/exports 目录，明确排除根目录 llm_profile.json 及任何密钥/凭据文件。
     - 本脚本仅交付代码，按需在运维/验收时显式运行。
 
 外部依赖：
@@ -81,7 +82,7 @@ def run_backup(data_dir: Path, out_archive: Path) -> Path:
             dst_conn.close()
             src_conn.close()
 
-        # 2. 拷贝封存模板、导入原件与导出目录
+        # 2. 仅拷贝业务数据目录（显式排除根目录 llm_profile.json 与任何密钥/凭据文件）
         for sub_name in ("templates", "imports", "exports"):
             src_sub = data_dir / sub_name
             if src_sub.exists():

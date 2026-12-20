@@ -26,6 +26,7 @@ from typing import Any  # 类型标注
 from zoneinfo import ZoneInfo  # 项目时区解析
 
 from formagent.config import Settings  # 全局运行配置
+from formagent.config_store import scrub_secret  # 脱敏异常消息防止带出密钥
 from formagent.extraction.http_client import HttpClientPool  # 连接池管理
 from formagent.extraction.offline_extractor import (  # 手改锁合并与离线兜底
     compute_draft_totals,
@@ -200,8 +201,13 @@ def extract_with_llm(
             headers=headers,
             json={**base_body, "response_format": {"type": "json_object"}},
         )
+        # 显式拦截 3xx 重定向，严禁把 Authorization 密钥头跟随跳转发送给第三方地址
+        if 300 <= resp.status_code < 400:
+            raise ValueError(f"上游地址返回重定向（HTTP {resp.status_code}），已拒绝跟随以防密钥泄露。")
         if resp.status_code in (400, 422):
             resp = client.post(endpoint, headers=headers, json=base_body)
+            if 300 <= resp.status_code < 400:
+                raise ValueError(f"上游地址返回重定向（HTTP {resp.status_code}），已拒绝跟随以防密钥泄露。")
         resp.raise_for_status()
         data = resp.json()
         raw_content = data["choices"][0]["message"]["content"]
@@ -222,6 +228,8 @@ def extract_with_llm(
             else []
         )
     except Exception as exc:
+        safe_err = scrub_secret(str(exc), settings.llm_api_key)
+        reason = "上游重定向已被安全拦截" if "重定向" in safe_err else type(exc).__name__
         return extract_offline(
             template_id=template_id,
             version_id=version_id,
@@ -229,7 +237,7 @@ def extract_with_llm(
             user_text=user_text,
             current_draft=current_draft,
             timezone_name=settings.timezone,
-            extra_notices=[f"兼容模型调用失败（{type(exc).__name__}），已安全降级为离线规则提取。"],
+            extra_notices=[f"兼容模型调用失败（{reason}），已安全降级为离线规则提取。"],
         )
 
     # 4. 合并手改锁并计算试算金额

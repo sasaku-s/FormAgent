@@ -23,6 +23,7 @@ import re  # 关键词与句式匹配
 from typing import Any  # 类型标注
 
 from formagent.config import Settings  # 运行配置
+from formagent.config_store import scrub_secret  # 异常信息密钥脱敏
 from formagent.extraction.http_client import HttpClientPool  # 共享连接池
 
 # 明确查询触发词（优先级高于草稿补充）
@@ -266,8 +267,13 @@ def _try_llm_route(
     try:
         client = http_pool.get_client()
         resp = client.post(endpoint, headers=headers, json={**body, "response_format": {"type": "json_object"}})
+        # 严禁跟随 3xx 重定向，防止把 Bearer 密钥泄露至第三方目标
+        if 300 <= resp.status_code < 400:
+            return None
         if resp.status_code in (400, 422):
             resp = client.post(endpoint, headers=headers, json=body)
+            if 300 <= resp.status_code < 400:
+                return None
         resp.raise_for_status()
         content = resp.json()["choices"][0]["message"]["content"].strip()
         m = re.match(r"^```(?:json)?\s*(.*?)\s*```$", content, flags=re.DOTALL | re.IGNORECASE)
@@ -280,7 +286,9 @@ def _try_llm_route(
                 return parsed
             if parsed["action"] in ("clarify", "no_match"):
                 return parsed
-    except Exception:
+    except Exception as exc:
+        # 异常脱敏后静默回退离线打分，绝不外泄密钥
+        _ = scrub_secret(str(exc), settings.llm_api_key)
         return None
     return None
 
